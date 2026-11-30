@@ -25,6 +25,12 @@ def load():
     return json.loads(STATE.read_text()) if STATE.exists() else {"picks": []}
 
 
+def universe():
+    """NIFTY 100 symbol -> {symbol, key}; the NIFTY 50 book universe is a subset."""
+    rows = json.loads((Path(__file__).with_name("nifty100_universe.json")).read_text())
+    return {u["symbol"]: u for u in rows}
+
+
 def save(s):
     STATE.parent.mkdir(parents=True, exist_ok=True); STATE.write_text(json.dumps(s, indent=2))
 
@@ -50,8 +56,8 @@ def day_candles(key, d):
 
 
 def add(owner, symbol, note):
-    s = load(); uni = {u["symbol"]: u for u in sb._load_universe()}
-    if symbol not in uni: sys.exit(f"{symbol} is not in the NIFTY 50 universe file")
+    s = load(); uni = universe()
+    if symbol not in uni: sys.exit(f"{symbol} is not in the NIFTY 100 universe file")
     now = datetime.now(IST)
     pid = f"{owner}-{sum(1 for p in s['picks'] if p['owner'] == owner) + 1}"
     s["picks"].append({"id": pid, "owner": owner, "symbol": symbol, "declared": now.strftime("%Y-%m-%d %H:%M IST"), "entry_on_or_after": entry_after(now).isoformat(), "note": note,
@@ -60,7 +66,7 @@ def add(owner, symbol, note):
 
 
 def update():
-    s = load(); uni = {u["symbol"]: u for u in sb._load_universe()}; today = datetime.now(IST); tdate = today.date(); after_close = (today.hour, today.minute) >= (15, 35)
+    s = load(); uni = universe(); today = datetime.now(IST); tdate = today.date(); after_close = (today.hour, today.minute) >= (15, 35)
     for p in s["picks"]:
         key = uni[p["symbol"]]["key"]
         if p["status"] == "pending":
@@ -69,9 +75,9 @@ def update():
                 if d == tdate and not after_close:
                     break                                                   # today's session is not finished
                 m = day_candles(key, d)
-                if len(m) and ((m["ts"].dt.hour * 60 + m["ts"].dt.minute) == 15 * 60 + 14).any():
-                    mm = m["ts"].dt.hour * 60 + m["ts"].dt.minute
-                    ep = float(m[mm == 15 * 60 + 14]["c"].iloc[0]); hi, lo = float(m["h"].max()), float(m["l"].min())
+                mm = (m["ts"].dt.hour * 60 + m["ts"].dt.minute) if len(m) else None
+                if len(m) and ((mm <= 15 * 60 + 14) & (mm >= 15 * 60)).any():        # the last trade at or before 15:14 (thin names may not print in that exact minute)
+                    ep = float(m[(mm <= 15 * 60 + 14)]["c"].iloc[-1]); hi, lo = float(m["h"].max()), float(m["l"].min())
                     df = sb.load_daily(key, bars=120); df = df[df["datetime"].dt.normalize() < pd.Timestamp(d)]
                     p.update(status="open", entry_date=d.isoformat(), entry_price=ep, atr=float(sb._atr_now(df, ep, hi, lo)), hwm=ep, last_close=ep, last_date=d.isoformat())
                     print(f"{p['id']} {p['symbol']}: entered {d} at {ep:,.2f} (ATR {p['atr']:.2f}, stop {ep - 2 * p['atr']:,.2f})")
