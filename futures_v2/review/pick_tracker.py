@@ -176,7 +176,7 @@ def final(as_of):
         r = (last / p["entry_price"] - 1) * 100
         rows.append((p, dict(last=last, ld=ld, ret=r, net=r - COST * 100, nr=nr, vs=r - COST * 100 - nr)))
     print(f"FUTURES GAME SCOREBOARD   as of {as_of} (marked at the last close on or before it, or at the exit)   {now:%Y-%m-%d %H:%M IST}\n")
-    print(f"  {'id':<10}{'stock':<12}{'status':<10}{'entry':<12}{'entry px':>10}{'to':<12}{'last/exit':>11}{'gross%':>8}{'net%':>8}{'NIFTY%':>8}{'net vs NIFTY':>13}  how it ended")
+    print(f"  {'id':<10}{'stock':<12}{'status':<10}{'entry':<12}{'entry px':>10} {'to':<11}{'last/exit':>11}{'gross%':>8}{'net%':>8}{'NIFTY%':>8}{'net vs NIFTY':>13}  how it ended")
     ranked = sorted([x for x in rows if x[1]], key=lambda x: -x[1]["net"])
     for p, m in ranked:
         print(f"  {p['id']:<10}{p['symbol']:<12}{p['status']:<10}{p['entry_date']:<12}{p['entry_price']:>10,.2f} {m['ld']:<11}{m['last']:>11,.2f}{m['ret']:>+8.2f}{m['net']:>+8.2f}{m['nr']:>+8.2f}{m['vs']:>+13.2f}  {(p['exit_reason'] or 'open, marked to market')[:60]}")
