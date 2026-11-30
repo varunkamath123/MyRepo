@@ -112,6 +112,8 @@ def report():
     for p in s["picks"]:
         if p["status"] == "pending":
             print(f"  {p['id']:<10}{p['symbol']:<11}{p['declared']:<22}{'pending':<9}{'on/after ' + p['entry_on_or_after']:<12}  waiting for the 15:14 entry price"); continue
+        if p["entry_price"] is None:
+            print(f"  {p['id']:<10}{p['symbol']:<11}{p['declared']:<22}{p['status']:<9}  {(p['exit_reason'] or '')[:80]}"); continue
         last = p["exit_price"] if p["status"] == "closed" else p["last_close"]; r = (last / p["entry_price"] - 1) * 100
         base = ncl[ncl.index <= pd.Timestamp(p["entry_date"])]
         nr = (((float(ncl.iloc[-1]) if p["status"] == "closed" else npx) / float(base.iloc[-1])) - 1) * 100 if len(base) else float("nan")
@@ -124,10 +126,76 @@ def report():
         else: print(f"\n  rule-based book: no entries on/after {e0} yet")
 
 
+def exit_pick(pid, reason):
+    """A DECLARED discretionary exit at the live price (or the last price when the market is closed), timestamped.  Automatic stop / trail exits still run daily."""
+    s = load(); uni = universe(); p = next((x for x in s["picks"] if x["id"] == pid), None)
+    if p is None: sys.exit(f"no pick {pid}")
+    now = datetime.now(IST)
+    if p["status"] == "pending":
+        p.update(status="cancelled", exit_date=now.date().isoformat(), exit_reason=f"CANCELLED before entry {now:%H:%M} IST: {reason}"); print(f"{pid} {p['symbol']}: cancelled before entry ({reason})")
+    elif p["status"] == "open":
+        key = uni[p["symbol"]]["key"]; px = float(sb.load_quotes([key])[key]["px"])
+        p.update(status="closed", exit_date=now.date().isoformat(), exit_price=px, exit_reason=f"DISCRETIONARY {now:%H:%M} IST: {reason}")
+        print(f"{pid} {p['symbol']}: EXITED at {px:,.2f} on {now:%Y-%m-%d %H:%M} IST ({(px / p['entry_price'] - 1) * 100:+.2f}% from the {p['entry_price']:,.2f} entry): {reason}")
+    else:
+        print(f"{pid} is already {p['status']}")
+    save(s)
+
+
+def self_report(owner, symbol, entry_px, last_px, entry_date, last_date, note):
+    s = load(); pid = f"{owner}-{sum(1 for p in s['picks'] if p['owner'] == owner) + 1}"
+    s["picks"].append({"id": pid, "owner": owner, "symbol": symbol, "declared": "self-reported", "entry_on_or_after": entry_date, "note": note, "status": "self", "entry_date": entry_date, "entry_price": float(entry_px),
+                       "atr": None, "hwm": max(float(entry_px), float(last_px)), "last_close": float(last_px), "last_date": last_date, "exit_date": None, "exit_price": None, "exit_reason": None})
+    save(s); print(f"recorded self-reported {pid}: {symbol} {entry_date} @ {entry_px} -> {last_date} @ {last_px}")
+
+
+def final(as_of):
+    """The December scoreboard: every pick marked at the close of `as_of` (or its exit), net of 0.10%, against NIFTY over the same dates."""
+    s = load(); uni = universe(); now = datetime.now(IST); asof = pd.Timestamp(as_of); after_close = (now.hour, now.minute) >= (15, 35)
+    nd = load_daily_ohlcv("NIFTY", bars=120); nd = nd[nd["datetime"].dt.dayofweek < 5]; ncl = pd.Series(nd["close"].values, index=nd["datetime"].dt.normalize())
+    if after_close and pd.Timestamp(now.date()) not in ncl.index:
+        try: ncl.loc[pd.Timestamp(now.date())] = float(get_ltp("NIFTY"))
+        except Exception: pass
+    rows = []
+    for p in s["picks"]:
+        if p["entry_price"] is None:
+            rows.append((p, None)); continue
+        if p["status"] in ("self",):
+            last, ld = p["last_close"], p["last_date"]
+        elif p["status"] == "closed":
+            last, ld = p["exit_price"], p["exit_date"]
+        else:
+            key = uni[p["symbol"]]["key"]; df = sb.load_daily(key, bars=120)
+            if after_close and df["datetime"].iloc[-1].normalize() < pd.Timestamp(now.date()):
+                q = sb.load_quotes([key])[key]; df = pd.concat([df, pd.DataFrame([{"datetime": pd.Timestamp(now.date()), "close": q["px"]}])], ignore_index=True)
+            df = df[df["datetime"].dt.normalize() <= asof]
+            if df.empty or df["datetime"].iloc[-1].normalize() < pd.Timestamp(p["entry_date"]): rows.append((p, None)); continue
+            last, ld = float(df["close"].iloc[-1]), df["datetime"].iloc[-1].date().isoformat()
+        b = ncl[ncl.index <= pd.Timestamp(p["entry_date"])]; e = ncl[ncl.index <= pd.Timestamp(ld)]
+        nr = (float(e.iloc[-1]) / float(b.iloc[-1]) - 1) * 100 if len(b) and len(e) else float("nan")
+        r = (last / p["entry_price"] - 1) * 100
+        rows.append((p, dict(last=last, ld=ld, ret=r, net=r - COST * 100, nr=nr, vs=r - COST * 100 - nr)))
+    print(f"FUTURES GAME SCOREBOARD   as of {as_of} (marked at the last close on or before it, or at the exit)   {now:%Y-%m-%d %H:%M IST}\n")
+    print(f"  {'id':<10}{'stock':<12}{'status':<10}{'entry':<12}{'entry px':>10}{'to':<12}{'last/exit':>11}{'gross%':>8}{'net%':>8}{'NIFTY%':>8}{'net vs NIFTY':>13}  how it ended")
+    ranked = sorted([x for x in rows if x[1]], key=lambda x: -x[1]["net"])
+    for p, m in ranked:
+        print(f"  {p['id']:<10}{p['symbol']:<12}{p['status']:<10}{p['entry_date']:<12}{p['entry_price']:>10,.2f} {m['ld']:<11}{m['last']:>11,.2f}{m['ret']:>+8.2f}{m['net']:>+8.2f}{m['nr']:>+8.2f}{m['vs']:>+13.2f}  {(p['exit_reason'] or 'open, marked to market')[:60]}")
+    for p, m in rows:
+        if not m: print(f"  {p['id']:<10}{p['symbol']:<12}{p['status']:<10}no entry yet / cancelled")
+    if len(ranked) >= 2: print(f"\n  ahead on net return: {ranked[0][0]['id']} ({ranked[0][0]['symbol']}) by {ranked[0][1]['net'] - ranked[1][1]['net']:+.2f} points over {ranked[1][0]['id']}")
+    print("  Reminder: one pair of picks is a coin flip; read nothing into it beyond the numbers until there are ~30 each.")
+
+
 ap = argparse.ArgumentParser()
 ap.add_argument("--add", nargs=2, metavar=("OWNER", "SYMBOL")); ap.add_argument("--note", default="")
 ap.add_argument("--update", action="store_true"); ap.add_argument("--report", action="store_true")
+ap.add_argument("--exit", metavar="ID"); ap.add_argument("--reason", default="")
+ap.add_argument("--final", action="store_true"); ap.add_argument("--as-of", default="2026-12-31")
+ap.add_argument("--self-report", nargs=4, metavar=("OWNER", "SYMBOL", "ENTRY_PRICE", "LAST_PRICE")); ap.add_argument("--entry-date"); ap.add_argument("--last-date")
 a = ap.parse_args()
 if a.add: add(a.add[0].lower(), a.add[1].upper(), a.note)
+if a.self_report: self_report(a.self_report[0].lower(), a.self_report[1].upper(), a.self_report[2], a.self_report[3], a.entry_date, a.last_date, a.note)
 if a.update: update()
-if a.report or not (a.add or a.update): report()
+if a.exit: exit_pick(a.exit, a.reason)
+if a.final: final(a.as_of)
+if a.report or not (a.add or a.update or a.exit or a.final or a.self_report): report()
