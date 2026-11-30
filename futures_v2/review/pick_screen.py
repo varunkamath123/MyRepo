@@ -1,5 +1,5 @@
 """Claude's paper pick, chosen by a screen FIXED BEFORE it is run (declared in this docstring; nothing here is investment advice, it is a paper experiment to compare a discretionary pick against the user's pick and the rule-based book).
-Universe: the 50 NIFTY names of the stock book, excluding anything already held (long book or short shadow).
+Universe: the NIFTY 100 (NSE's list; widened from the book's 50 names on Nov 30 at the user's invitation, criteria UNCHANGED), excluding anything already held by the book (long book or short shadow) so the pick is independent of it.
 Setup the strategy trades is a breakout above the prior-20-day high on volume; the screen looks for the stock CLOSEST to that trigger but not yet through it, in an established uptrend:
   1. close within 0-3% BELOW the 20-day high that tomorrow's signal will use (the last 19 completed sessions' highs plus today's high)
   2. close above its 50-day and its 200-day average
@@ -8,12 +8,29 @@ Entry convention (same as the book): the 15:14 price of the first session after 
 import sys
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+import gzip, io, json
 import numpy as np
 import pandas as pd
+import requests
 import stock_book as sb
 from brokers.upstox_data import load_daily_ohlcv
 
-st = sb._load_state(); uni = {u["symbol"]: u for u in sb._load_universe()}
+
+def n100_universe():
+    """NIFTY 100 constituents (NSE list) joined to Upstox NSE_EQ keys; cached next to this script so the universe of a given pick is on record."""
+    f = Path(__file__).with_name("nifty100_universe.json")
+    if f.exists():
+        return json.loads(f.read_text())
+    r = requests.get("https://archives.nseindia.com/content/indices/ind_nifty100list.csv", headers={"User-Agent": "Mozilla/5.0"}, timeout=30); r.raise_for_status()
+    syms = pd.read_csv(io.StringIO(r.text))["Symbol"].str.strip().tolist()
+    m = json.loads(gzip.decompress(requests.get("https://assets.upstox.com/market-quote/instruments/exchange/NSE.json.gz", timeout=90).content))
+    eq = {x["trading_symbol"]: x["instrument_key"] for x in m if x.get("segment") == "NSE_EQ" and x.get("instrument_type") == "EQ"}
+    rows = [{"symbol": s, "key": eq[s]} for s in syms if s in eq]
+    f.write_text(json.dumps(rows, indent=1)); print(f"universe: {len(rows)} of {len(syms)} NIFTY 100 names written; missing {[s for s in syms if s not in eq]}")
+    return rows
+
+
+st = sb._load_state(); uni = {u["symbol"]: u for u in n100_universe()}
 held = set(st["positions"]) | set(st["shorts"])
 q = sb.load_quotes([u["key"] for u in uni.values()])
 nd = load_daily_ohlcv("NIFTY", bars=60); nd = nd[nd["datetime"].dt.dayofweek < 5]
