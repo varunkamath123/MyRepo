@@ -1,0 +1,127 @@
+"""Paper tracker for discretionary picks (Claude's vs the user's), under the book's own rules so the comparison measures the PICK, not the exit.  Nothing here is investment advice; it is a paper experiment.
+Each pick is declared and timestamped (state file, git journal); the ENTRY is the 15:14 price (the book's convention: last continuous price before the closing auction) of the first session on or after the declaration
+(a pick declared before 15:00 IST on a weekday enters that day, otherwise the next weekday); EXITS are the live long rules judged on closes: initial stop at entry - 2 ATR, trail at highest close - 4 ATR (ATR14 incl. the day's range).
+The report compares each pick with NIFTY over the same period and with the stock book's rule-based positions entered on/after the same date.  Costs: 0.10% round trip is shown separately.
+Usage (EC2, cd /opt/kronos_bot/repo):
+  python futures_v2/review/pick_tracker.py --add claude RELIANCE --note "..."     declare a pick (owner: claude | user)
+  python futures_v2/review/pick_tracker.py --update --report                      mark everything (cron, 16:40 IST on weekdays)
+  python futures_v2/review/pick_tracker.py --report                               just print"""
+import argparse, json, sys
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parents[2])); sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "intraday"))
+import numpy as np
+import pandas as pd
+import stock_book as sb
+import common as C
+from brokers.upstox_data import load_daily_ohlcv, get_ltp
+
+IST = timezone(timedelta(hours=5, minutes=30))
+STATE = Path("/opt/kronos_bot/data/picks/picks_state.json")
+COST = 0.001
+
+
+def load():
+    return json.loads(STATE.read_text()) if STATE.exists() else {"picks": []}
+
+
+def save(s):
+    STATE.parent.mkdir(parents=True, exist_ok=True); STATE.write_text(json.dumps(s, indent=2))
+
+
+def next_weekday(d):
+    d += timedelta(days=1)
+    while d.weekday() >= 5: d += timedelta(days=1)
+    return d
+
+
+def entry_after(now):
+    d = now.date()
+    if d.weekday() < 5 and (now.hour, now.minute) < (15, 0):
+        return d
+    return next_weekday(d)
+
+
+def day_candles(key, d):
+    """1-minute candles of one session (history for past days, the intraday feed for today)."""
+    today = datetime.now(IST).date()
+    df = C.candles_intraday(key, "minutes", 1) if d == today else C.candles_range(key, "minutes", 1, d, d)
+    return df[df["ts"].dt.date == d] if len(df) else df
+
+
+def add(owner, symbol, note):
+    s = load(); uni = {u["symbol"]: u for u in sb._load_universe()}
+    if symbol not in uni: sys.exit(f"{symbol} is not in the NIFTY 50 universe file")
+    now = datetime.now(IST)
+    pid = f"{owner}-{sum(1 for p in s['picks'] if p['owner'] == owner) + 1}"
+    s["picks"].append({"id": pid, "owner": owner, "symbol": symbol, "declared": now.strftime("%Y-%m-%d %H:%M IST"), "entry_on_or_after": entry_after(now).isoformat(), "note": note,
+                       "status": "pending", "entry_date": None, "entry_price": None, "atr": None, "hwm": None, "last_close": None, "last_date": None, "exit_date": None, "exit_price": None, "exit_reason": None})
+    save(s); print(f"declared {pid}: {symbol} at {now:%Y-%m-%d %H:%M} IST; entry = the 15:14 price on/after {entry_after(now)}")
+
+
+def update():
+    s = load(); uni = {u["symbol"]: u for u in sb._load_universe()}; today = datetime.now(IST); tdate = today.date(); after_close = (today.hour, today.minute) >= (15, 35)
+    for p in s["picks"]:
+        key = uni[p["symbol"]]["key"]
+        if p["status"] == "pending":
+            d = datetime.fromisoformat(p["entry_on_or_after"]).date()
+            while d <= tdate:
+                if d == tdate and not after_close:
+                    break                                                   # today's session is not finished
+                m = day_candles(key, d)
+                if len(m) and ((m["ts"].dt.hour * 60 + m["ts"].dt.minute) == 15 * 60 + 14).any():
+                    mm = m["ts"].dt.hour * 60 + m["ts"].dt.minute
+                    ep = float(m[mm == 15 * 60 + 14]["c"].iloc[0]); hi, lo = float(m["h"].max()), float(m["l"].min())
+                    df = sb.load_daily(key, bars=120); df = df[df["datetime"].dt.normalize() < pd.Timestamp(d)]
+                    p.update(status="open", entry_date=d.isoformat(), entry_price=ep, atr=float(sb._atr_now(df, ep, hi, lo)), hwm=ep, last_close=ep, last_date=d.isoformat())
+                    print(f"{p['id']} {p['symbol']}: entered {d} at {ep:,.2f} (ATR {p['atr']:.2f}, stop {ep - 2 * p['atr']:,.2f})")
+                    break
+                d = next_weekday(d)                                         # holiday or no data: try the next weekday
+        if p["status"] == "open":
+            df = sb.load_daily(key, bars=120)                               # completed sessions through yesterday
+            if after_close and df["datetime"].iloc[-1].normalize() < pd.Timestamp(tdate) and tdate.isoformat() > p["entry_date"]:
+                q = sb.load_quotes([key])[key]
+                df = pd.concat([df, pd.DataFrame([{"datetime": pd.Timestamp(tdate), "open": q["px"], "high": q["high"] or q["px"], "low": q["low"] or q["px"], "close": q["px"], "volume": q["vol"]}])], ignore_index=True)
+            ed = pd.Timestamp(p["entry_date"])
+            for i in range(len(df)):
+                dt = df["datetime"].iloc[i].normalize()
+                if dt <= ed or dt.date().isoformat() <= p["last_date"]:
+                    continue
+                c = float(df["close"].iloc[i]); p["hwm"] = max(p["hwm"], c); p["last_close"] = c; p["last_date"] = dt.date().isoformat()
+                atr = float(sb._atr(df.iloc[:i + 1]))
+                reason = "STOP_LOSS" if c <= p["entry_price"] - 2 * p["atr"] else ("TRAIL_EXIT" if c < p["hwm"] - 4 * atr else None)
+                if reason:
+                    p.update(status="closed", exit_date=p["last_date"], exit_price=c, exit_reason=reason); print(f"{p['id']} {p['symbol']}: {reason} at {c:,.2f} on {p['last_date']}"); break
+    save(s)
+
+
+def report():
+    s = load()
+    if not s["picks"]: print("no picks declared"); return
+    nd = load_daily_ohlcv("NIFTY", bars=80); nd = nd[nd["datetime"].dt.dayofweek < 5]; ncl = pd.Series(nd["close"].values, index=nd["datetime"].dt.normalize())
+    try: npx = float(get_ltp("NIFTY"))
+    except Exception: npx = float(ncl.iloc[-1])
+    st_ = sb._load_state(); print(f"PICK TRACKER   {datetime.now(IST):%Y-%m-%d %H:%M IST}   NIFTY {npx:,.1f}\n")
+    print(f"  {'id':<10}{'stock':<11}{'declared':<22}{'status':<9}{'entry':<12}{'entry px':>10}{'last':>10}{'ret%':>8}{'net%':>8}{'NIFTY%':>8}{'vs NIFTY':>9}{'peak%':>7}  exit / note")
+    for p in s["picks"]:
+        if p["status"] == "pending":
+            print(f"  {p['id']:<10}{p['symbol']:<11}{p['declared']:<22}{'pending':<9}{'on/after ' + p['entry_on_or_after']:<12}  waiting for the 15:14 entry price"); continue
+        last = p["exit_price"] if p["status"] == "closed" else p["last_close"]; r = (last / p["entry_price"] - 1) * 100
+        base = ncl[ncl.index <= pd.Timestamp(p["entry_date"])]
+        nr = (((float(ncl.iloc[-1]) if p["status"] == "closed" else npx) / float(base.iloc[-1])) - 1) * 100 if len(base) else float("nan")
+        print(f"  {p['id']:<10}{p['symbol']:<11}{p['declared']:<22}{p['status']:<9}{p['entry_date']:<12}{p['entry_price']:>10,.2f}{last:>10,.2f}{r:>+8.2f}{r - COST * 100:>+8.2f}{nr:>+8.2f}{r - nr:>+9.2f}{(p['hwm'] / p['entry_price'] - 1) * 100:>+7.1f}  "
+              f"{(p['exit_reason'] + ' ' + p['exit_date']) if p['status'] == 'closed' else p['note'][:60]}")
+    eds = [p["entry_date"] for p in s["picks"] if p["entry_date"]]
+    if eds:
+        e0 = min(eds); rb = [(sym, pos) for sym, pos in st_["positions"].items() if pos["entry_date"] >= e0]
+        if rb: print(f"\n  rule-based book entries on/after {e0}: {len(rb)} positions, " + ", ".join(f"{sym} ({pos['entry_date']})" for sym, pos in rb))
+        else: print(f"\n  rule-based book: no entries on/after {e0} yet")
+
+
+ap = argparse.ArgumentParser()
+ap.add_argument("--add", nargs=2, metavar=("OWNER", "SYMBOL")); ap.add_argument("--note", default="")
+ap.add_argument("--update", action="store_true"); ap.add_argument("--report", action="store_true")
+a = ap.parse_args()
+if a.add: add(a.add[0].lower(), a.add[1].upper(), a.note)
+if a.update: update()
+if a.report or not (a.add or a.update): report()
