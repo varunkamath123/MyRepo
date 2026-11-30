@@ -25,6 +25,13 @@ Current declared pick: claude-1 = BAJAJHLDNG (declared 2026-11-30 19:22 IST).
 - Discretionary exit: Claude may exit any time it judges the thesis broken, but only inside a live conversation (Claude does not watch the market in the background), only with a stated reason, and it is recorded at the live price with a timestamp: `--exit ID --reason "..."`. No exits justified by hindsight. A natural declared reason is the screen's own condition failing at a close (close below its 50-day average).
 - Scoreboard: the close of 2026-12-31 (or the last session on/before it). Open picks are marked to market, net of 0.10%, against NIFTY over the same dates.
 
+## Contest rules (refined Nov 30; the game is now Claude vs the user on net P&L at the Dec 31 2026 close)
+- Objective: the best EXPECTED net P&L, honestly. No variance gaming, no hindsight. Say plainly that beating the user is mostly luck (about a coin flip); no signal in the project's tests ranks which stock does best.
+- The pick stays claude-1 = BAJAJHLDNG: nothing in the evidence favours another name, and swapping only because the user challenged it would be reacting, not reasoning. Facts to disclose: about Rs39 crore/day traded (RELIANCE about Rs2,800 crore), not in F&O, ATR about 3%; irrelevant at a Rs3.5L position.
+- Costs: picks are CASH trades, net returns use 0.25% round trip for BOTH sides (tracker COST), compared on equal notional, as % return.
+- One position at a time. Exit any time inside a live conversation (declared, timestamped, with a reason). No re-entry unless the user agrees (ask them; a single declared re-entry is the natural proposal). With several picks, the scoreboard compounds that owner's picks in order, flat in between.
+- Integrity: rules are changed only before entry or with the user's agreement, always logged in the journal; never use a rule change that favours Claude after seeing prices. The user declares their pick privately before 15:00 IST on Dec 1.
+
 ## How to run it (EC2 holds the data; key and host)
 ```
 KEY="/c/Users/Varun Kamath/Downloads/kronos-futures-key.pem"

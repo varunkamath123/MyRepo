@@ -18,7 +18,7 @@ from brokers.upstox_data import load_daily_ohlcv, get_ltp
 
 IST = timezone(timedelta(hours=5, minutes=30))
 STATE = Path("/opt/kronos_bot/data/picks/picks_state.json")
-COST = 0.001
+COST = 0.0025          # the picks are CASH trades: delivery round trip (STT both ways, stamp duty, exchange / DP charges)
 
 
 def load():
@@ -182,7 +182,13 @@ def final(as_of):
         print(f"  {p['id']:<10}{p['symbol']:<12}{p['status']:<10}{p['entry_date']:<12}{p['entry_price']:>10,.2f} {m['ld']:<11}{m['last']:>11,.2f}{m['ret']:>+8.2f}{m['net']:>+8.2f}{m['nr']:>+8.2f}{m['vs']:>+13.2f}  {(p['exit_reason'] or 'open, marked to market')[:60]}")
     for p, m in rows:
         if not m: print(f"  {p['id']:<10}{p['symbol']:<12}{p['status']:<10}no entry yet / cancelled")
-    if len(ranked) >= 2: print(f"\n  ahead on net return: {ranked[0][0]['id']} ({ranked[0][0]['symbol']}) by {ranked[0][1]['net'] - ranked[1][1]['net']:+.2f} points over {ranked[1][0]['id']}")
+    by = {}
+    for p, m in ranked: by.setdefault(p["owner"], []).append(m["net"])
+    tot = {o: (float(np.prod([1 + x / 100 for x in v])) - 1) * 100 for o, v in by.items()}
+    if tot:
+        print("\n  OWNER TOTALS (that owner's picks compounded in order, flat in between; net of costs): " + "   ".join(f"{o}: {v:+.2f}% ({len(by[o])} pick{'s' if len(by[o]) > 1 else ''})" for o, v in sorted(tot.items(), key=lambda kv: -kv[1])))
+    if len(tot) >= 2:
+        o = sorted(tot.items(), key=lambda kv: -kv[1]); print(f"  LEADER on net return: {o[0][0]} by {o[0][1] - o[1][1]:+.2f} points over {o[1][0]}")
     print("  Reminder: one pair of picks is a coin flip; read nothing into it beyond the numbers until there are ~30 each.")
 
 
