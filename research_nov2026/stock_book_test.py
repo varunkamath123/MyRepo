@@ -10,7 +10,7 @@ assert sb.__file__.startswith("/opt/kronos_bot/research/stage_stock"), sb.__file
 logging.disable(logging.CRITICAL)
 
 T = Path("/tmp/stock_book_test"); T.mkdir(exist_ok=True)
-sb.STATE_FILE, sb.TRADES_LOG, sb.SIGNALS_LOG = T / "state.json", T / "trades.jsonl", T / "signals.jsonl"
+sb.STATE_FILE, sb.TRADES_LOG, sb.SIGNALS_LOG, sb.ACCOUNT_LOG = T / "state.json", T / "trades.jsonl", T / "signals.jsonl", T / "account.jsonl"
 results = []
 
 
@@ -327,6 +327,114 @@ st["stats"]["capital"] = {k: v for k, v in st["stats"]["capital"].items() if k !
 ev_ = sb.run_day(st, UNI[:1], {"AAA": {"df": DF, "px": 101.0, "vol": 1000.0}}, TODAY, vol_adj=1.0, regime=ABOVE)
 check("a position / stats saved before rotation existed (no rotated keys) still runs", ev_ == [] and "AAA" in st["positions"])
 
+print("MG: the capital ledger as a real account (equity, margin used, margin test, shortfall)")
+def mk2(sym, entry, ep, slot=False, cash_shares=0, risk_lots=0, hwm=None):
+    return sb.asdict(sb.StockPos(sym, entry, ep, 2.0, 100, slot, 1.7, risk_lots=risk_lots, hwm=(ep if hwm is None else hwm), cash_shares=cash_shares))
+_cap0 = sb.CAPITAL_ACCOUNT
+sb.CAPITAL_ACCOUNT = 4_000.0                        # per-position margin = 18% x Rs10,200 = Rs1,836; the 80% entry limit = Rs3,200
+D2s = {"DDD": {"df": DF, "px": 102.0, "vol": 3000.0}, "EEE": {"df": DF, "px": 102.0, "vol": 2000.0}}
+st = fresh(); sb.run_day(st, UNI, D2s, TODAY, vol_adj=1.0, regime=ABOVE)
+check("margin test: two signals, slots free, margin room for one -> the stronger volume takes the capital slot, the other is signal-only",
+      st["positions"]["DDD"]["slot"] is True and st["positions"]["EEE"]["slot"] is False, f"({st['positions']['DDD']['slot']}, {st['positions']['EEE']['slot']})")
+e = [json.loads(l) for l in sb.TRADES_LOG.read_text().splitlines() if '"ENTRY"' in l]
+check("ENTRY record carries the estimated margin", abs(e[0]["capital_margin_est"] - 0.18 * 102.0 * 100) < 1e-6)
+st = fresh(); st["positions"]["AAA"] = mk2("AAA", RECENT, 100.0, slot=True)
+sb.run_day(st, UNI, {"AAA": {"df": DF, "px": 150.0, "vol": 1000.0}, "DDD": D2s["DDD"]}, TODAY, vol_adj=1.0, regime=ABOVE)
+check("open gains count as equity: +Rs5,000 on AAA lifts the limit and DDD gets a capital slot too", st["positions"]["DDD"]["slot"] is True)
+sb.CAPITAL_ACCOUNT = 1_000.0                         # equity Rs1,000 < margin Rs1,800 for one position
+st = fresh(); st["positions"]["AAA"] = mk2("AAA", RECENT, 100.0, slot=True)
+sb.run_day(st, UNI[:1], {"AAA": {"df": DF, "px": 100.0, "vol": 1000.0}}, TODAY, vol_adj=1.0, regime=ABOVE)
+a = st["account"]["capital"]
+check("equity below margin -> shortfall flagged in the account snapshot and counted once", a["shortfall"] is True and st["stats"]["capital"]["shortfall_days"] == 1 and abs(a["equity"] - 1000.0) < 1e-6 and abs(a["margin_used"] - 1800.0) < 1e-6, f"({a})")
+sb.run_day(st, UNI[:1], {"AAA": {"df": DF, "px": 100.0, "vol": 1000.0}}, TODAY, vol_adj=1.0, regime=ABOVE)
+check("a second run the same day does not double count the shortfall day", st["stats"]["capital"]["shortfall_days"] == 1)
+sb.run_day(st, UNI[:1], {"AAA": {"df": DF, "px": 100.0, "vol": 1000.0}}, "2026-11-10", vol_adj=1.0, regime=ABOVE)
+check("the next day's shortfall is counted", st["stats"]["capital"]["shortfall_days"] == 2)
+buf = io.StringIO()
+with contextlib.redirect_stdout(buf):
+    sb.print_status(st)
+check("status shows the account lines and the shortfall warning", "ACCOUNTS as of" in buf.getvalue() and "capital account" in buf.getvalue() and "MARGIN SHORTFALL" in buf.getvalue())
+st = fresh(); st["positions"]["AAA"] = mk2("AAA", RECENT, 100.0, slot=True); st["stats"]["capital"]["pnl_inr"] = 2_000.0
+sb.run_day(st, UNI[:1], {"AAA": {"df": DF, "px": 100.0, "vol": 1000.0}}, TODAY, vol_adj=1.0, regime=ABOVE)
+check("realised capital-ledger P&L counts as equity (no shortfall once +Rs2,000 is banked)", st["account"]["capital"]["shortfall"] is False and abs(st["account"]["capital"]["equity"] - 3000.0) < 1e-6)
+sb.CAPITAL_ACCOUNT = 4_000.0
+st = fresh(); st["positions"]["AAA"] = mk2("AAA", OLD, 100.0, slot=True)
+sb.run_day(st, UNI, {"AAA": {"df": DF, "px": 101.0, "vol": 1000.0}, "DDD": D2s["DDD"]}, TODAY, vol_adj=1.0, regime=ABOVE)
+check("margin (not the slot count) blocks the new signal, a stale holder exists and freeing it makes the margin fit -> rotation",
+      st["positions"]["DDD"]["slot"] is True and st["positions"]["AAA"]["slot"] is False and st["stats"]["capital"]["rotated"] == 1)
+st = fresh(); st["positions"]["AAA"] = mk2("AAA", OLD, 100.0, slot=True); st["positions"]["BBB"] = mk2("BBB", OLD, 103.0, slot=True)
+sb.run_day(st, UNI, {"AAA": {"df": DF, "px": 101.0, "vol": 1000.0}, "BBB": {"df": DF, "px": 102.0, "vol": 1000.0}, "DDD": D2s["DDD"]}, TODAY, vol_adj=1.0, regime=ABOVE)
+check("freeing ONE stale holder would not make the margin fit (two held, over the limit) -> no pointless rotation",
+      st["positions"]["DDD"]["slot"] is False and st["stats"]["capital"]["rotated"] == 0 and st["positions"]["AAA"]["slot"] is True and st["positions"]["BBB"]["slot"] is True)
+sb.CAPITAL_ACCOUNT = _cap0
+
+print("CS: the unleveraged cash ledger (5 x 20% of equity, shares, delivery costs, stale rotation)")
+_cash0 = sb.CASH_CAPITAL
+sb.CASH_CAPITAL = 100_000.0
+st = fresh(); ev_ = sb.run_day(st, UNI[:1] + [UNI[3]], {"DDD": D2s["DDD"]}, TODAY, vol_adj=1.0, regime=ABOVE)
+e = [r for r in ev_ if r["event"] == "ENTRY"][0]
+check("cash sizing: 20% of Rs1,00,000 at Rs102 = 196 shares (floor), recorded on the position and the ENTRY", st["positions"]["DDD"]["cash_shares"] == 196 and e["cash_shares"] == 196 and abs(e["cash_notional"] - 196 * 102.0) < 1e-6)
+ac = st["account"]["cash"]
+check("cash account snapshot: equity Rs1,00,000, invested 196 x 102, free = the rest", abs(ac["equity"] - 100_000.0) < 1e-6 and abs(ac["invested"] - 19_992.0) < 1e-6 and abs(ac["free"] - 80_008.0) < 1e-6 and ac["positions"] == 1)
+st = fresh()
+D6 = {u["symbol"]: {"df": DF, "px": 102.0, "vol": 2000.0 + 100 * i} for i, u in enumerate(UNI6)}
+sb.run_day(st, UNI6, D6, TODAY, vol_adj=1.0, regime=ABOVE)
+cs_ = sorted([(p["cash_shares"], s) for s, p in st["positions"].items()])
+check("six signals: five get cash shares (strongest volume first), the weakest (A1) gets none", sum(1 for p in st["positions"].values() if p["cash_shares"] > 0) == 5 and st["positions"]["A1"]["cash_shares"] == 0, f"({cs_})")
+check("cash never goes negative: total invested <= Rs1,00,000", sb._cash_account(st, D6)["free"] >= -1e-6)
+_w0 = sb.CASH_WEIGHT; sb.CASH_WEIGHT = 0.6
+st = fresh(); sb.run_day(st, UNI[3:5], {"DDD": D2s["DDD"], "EEE": D2s["EEE"]}, TODAY, vol_adj=1.0, regime=ABOVE)
+sh_ = sorted([p["cash_shares"] for p in st["positions"].values()], reverse=True)
+check("the free-cash limit binds: 60% weight -> first 588 shares, second limited to the remaining free cash (392)", sh_ == [588, 392], f"({sh_})")
+sb.CASH_WEIGHT = _w0
+st = fresh(); st["positions"]["AAA"] = mk2("AAA", RECENT, 100.0, slot=True, cash_shares=100)
+ev_ = sb.run_day(st, UNI[:1], {"AAA": {"df": DF, "px": 95.0, "vol": 1000.0}}, TODAY, vol_adj=1.0, regime=ABOVE)
+x = [r for r in ev_ if r["event"] == "EXIT"][0]
+want = (95.0 - 100.0) * 100 - 0.0025 * 100.0 * 100
+check("exit books the cash ledger in shares with delivery costs; futures ledgers keep their own per-lot P&L", abs(st["stats"]["cash"]["pnl_inr"] - want) < 1e-6 and st["stats"]["cash"]["n"] == 1 and abs(x["pnl_cash_inr"] - want) < 1e-6
+      and x["cash_shares"] == 100 and st["stats"]["signal"]["n"] == 1, f"({st['stats']['cash']['pnl_inr']:+.1f} vs {want:+.1f})")
+st = fresh()
+for s in ("A1", "A2", "A3", "A4", "A5"):
+    st["positions"][s] = mk2(s, OLD, 100.0, slot=False, cash_shares=100)
+DR = {s: {"df": DF, "px": px, "vol": 1000.0} for s, px in (("A1", 101.0), ("A2", 100.5), ("A3", 99.5), ("A4", 100.0), ("A5", 101.5))}
+DR["A6"] = {"df": DF, "px": 102.0, "vol": 2000.0}
+ev_ = sb.run_day(st, UNI6, DR, TODAY, vol_adj=1.0, regime=ABOVE)
+rr = [e for e in ev_ if e["event"] == "ROTATE_OUT" and e["book"] == "cash"]
+check("five stale cash holders + a new signal: the weakest (A3) is rotated out of the CASH ledger and A6 takes its place with freed cash",
+      len(rr) == 1 and rr[0]["symbol"] == "A3" and st["positions"]["A3"]["cash_shares"] == 0 and st["positions"]["A6"]["cash_shares"] >= 1 and sum(1 for p in st["positions"].values() if p["cash_shares"] > 0) == 5,
+      f"({[(r['book'], r['symbol']) for r in rr]}, A6 shares {st['positions']['A6']['cash_shares']})")
+want = (99.5 - 100.0) * 100 - 0.0025 * 100.0 * 100
+check("the cash rotation is booked at the day's price with delivery costs; the position stays in the signal ledger", abs(st["stats"]["cash"]["pnl_inr"] - want) < 1e-6 and "A3" in st["positions"] and st["stats"]["cash"]["rotated"] == 1, f"({st['stats']['cash']['pnl_inr']:+.1f} vs {want:+.1f})")
+sb.ROTATE_STALE = False
+st = fresh()
+for s in ("A1", "A2", "A3", "A4", "A5"):
+    st["positions"][s] = mk2(s, OLD, 100.0, slot=False, cash_shares=100)
+sb.run_day(st, UNI6, DR, TODAY, vol_adj=1.0, regime=ABOVE)
+check("ROTATE_STALE = False: no cash rotation, the sixth stays out of the cash ledger", st["positions"]["A6"]["cash_shares"] == 0 and st["stats"]["cash"]["rotated"] == 0)
+sb.ROTATE_STALE = True
+st = fresh(); sb.run_day(st, UNI[:1] + [UNI[3]], {"DDD": D2s["DDD"]}, TODAY, vol_adj=1.0, regime=BELOW)
+check("the cash ledger has no NIFTY regime filter (below the 200-DMA it still buys; the capital slot is closed)", st["positions"]["DDD"]["cash_shares"] > 0 and st["positions"]["DDD"]["slot"] is False)
+# seeding
+st = fresh()
+for i, (s, v) in enumerate((("A1", 2.8), ("A2", 2.0), ("A3", 1.9), ("A4", 1.8), ("A5", 1.7), ("A6", 1.6), ("B1", 1.5))):
+    st["positions"][s] = mk2(s, "2026-11-11", 100.0 + i)
+entries = [{"event": "ENTRY", "book": "long", "symbol": s, "entry_date": "2026-11-11", "volx": v} for s, v in (("A1", 2.8), ("A2", 2.0), ("A3", 1.9), ("A4", 1.8), ("A5", 1.7), ("A6", 1.6), ("B1", 1.5))]
+n = sb.seed_cash_ledger(st, entries)
+seeded = sorted(s for s, p in st["positions"].items() if p["cash_shares"] > 0)
+check("seed: the five strongest volumes get cash shares (20% of Rs1,00,000 at their entry prices), the other two do not", n == 5 and seeded == ["A1", "A2", "A3", "A4", "A5"] and st["positions"]["A1"]["cash_shares"] == int(20_000 // 100.0), f"({n}, {seeded})")
+check("seed is idempotent (a second call seeds nothing)", sb.seed_cash_ledger(st, entries) == 0)
+st["stats"]["signal"]["n"] = 1
+check("seed refuses once any trade has closed (the backfill would be invalid)", sb.seed_cash_ledger(st, entries) == -1)
+buf = io.StringIO()
+with contextlib.redirect_stdout(buf):
+    sb.print_status(st)
+check("status shows the CASH BOOK line and the +CASH x position tag", "CASH BOOK" in buf.getvalue() and "+CASH x" in buf.getvalue())
+old_pos = {k: v for k, v in mk2("AAA", OLD, 100.0).items() if k not in ("cash_shares", "cash_rotated_date")}
+sb.STATE_FILE.write_text(json.dumps({"positions": {"AAA": old_pos}, "stats": {}})); st = sb._load_state()
+ev_ = sb.run_day(st, UNI[:1], {"AAA": {"df": DF, "px": 101.0, "vol": 1000.0}}, TODAY, vol_adj=1.0, regime=ABOVE)
+check("a state saved before the cash ledger existed (no cash stats, no cash_shares key) loads and runs", ev_ == [] and "cash" in st["stats"] and st["stats"]["cash"]["n"] == 0)
+sb.CASH_CAPITAL = _cash0
+
 print("RB: risk book (equal risk, count and gross caps)")
 st = fresh()
 sb.run_day(st, UNI[:1], {"AAA": {"df": DF, "px": 102.0, "vol": 2000.0}}, TODAY, vol_adj=1.0, regime=ABOVE)
@@ -391,6 +499,7 @@ def regime_for(D):
 
 
 st = fresh()
+cash_max, cash_min_free, cash_min_eq, cap_calls, cap_max_pos = 0, 1e18, 1e18, 0, 0
 for D in cal:
     data = {}
     for s in names:
@@ -400,6 +509,9 @@ for D in cal:
         data[s] = {"df": full[s].iloc[:j], "px": float(full[s]["close"].iloc[j]), "vol": float(full[s]["volume"].iloc[j]),
                    "high": float(full[s]["high"].iloc[j]), "low": float(full[s]["low"].iloc[j])}
     sb.run_day(st, uni, data, str(D.date()), vol_adj=1.0, write_logs=False, regime=regime_for(D))
+    _ca = sb._cash_account(st, data); cash_max = max(cash_max, _ca["n"]); cash_min_free = min(cash_min_free, _ca["free"]); cash_min_eq = min(cash_min_eq, _ca["equity"])
+    cap_max_pos = max(cap_max_pos, sum(1 for p in st["positions"].values() if p.get("slot")))
+    cap_calls += 1 if st["account"]["capital"]["shortfall"] else 0
 
 
 def line(name, k, extra=""):
@@ -444,7 +556,15 @@ check("every closed live long has a paired base-exit outcome (ledger counts matc
 cp, rk = st["stats"]["capital"], st["stats"]["risk"]
 print(f"  capital ledger: {cp['n']} closed ({cp.get('rotated', 0)} by stale rotation), win {cp['wins']/max(cp['n'],1)*100:.0f}%, {cp['sum_ret_pct']/max(cp['n'],1):+.2f}%/trade, Rs{cp['pnl_inr']:+,.0f} per lot;   risk ledger: {rk['n']} closed ({rk.get('rotated', 0)} by rotation), Rs{rk['pnl_inr']:+,.0f}")
 check("stale rotation leaves the SIGNAL ledger untouched (same 368 closed trades and +3.58%/trade as before rotation existed)", sg["n"] == 368 and abs(eng_mean - 3.58) <= 0.01, f"({sg['n']}, {eng_mean:+.2f})")
-check("stale rotation fired in the 3y replay (capital ledger)", cp.get("rotated", 0) > 0, f"({cp.get('rotated', 0)})")
+ch = st["stats"]["cash"]
+rot_total = cp.get("rotated", 0) + rk.get("rotated", 0) + ch.get("rotated", 0)
+print(f"  cash ledger (5 x 20% of Rs3.5L, shares, delivery costs): {ch['n']} closed ({ch.get('rotated', 0)} by rotation), win {ch['wins']/max(ch['n'],1)*100:.0f}%, {ch['sum_ret_pct']/max(ch['n'],1):+.2f}%/trade, Rs{ch['pnl_inr']:+,.0f}; "
+      f"max {cash_max} positions, min free cash Rs{cash_min_free:,.0f}, min equity Rs{cash_min_eq:,.0f}")
+print(f"  capital account (Rs3.5L, margin test): max {cap_max_pos} positions held at once, {cap_calls} run-days in margin shortfall, {cp['n']} closed")
+check("stale rotation fired somewhere in the 3y replay (capital, risk or cash ledger)", rot_total > 0, f"(capital {cp.get('rotated', 0)}, risk {rk.get('rotated', 0)}, cash {ch.get('rotated', 0)})")
+check("cash ledger invariants over the whole replay: never more than 5 positions, free cash never negative, equity always positive", cash_max <= 5 and cash_min_free >= -1.0 and cash_min_eq > 0, f"({cash_max}, {cash_min_free:,.0f}, {cash_min_eq:,.0f})")
+check("the cash ledger traded in the replay", ch["n"] > 10, f"({ch['n']})")
+check("the capital account never holds more than its 3 slots, and the margin test keeps shortfall days a small minority of run-days", cap_max_pos <= sb.MAX_SLOTS and cap_calls < 0.15 * len(cal), f"({cap_max_pos} positions max, {cap_calls} shortfall days of {len(cal)})")
 check("short shadow loses, as the research found (-1.25% short-only sim): within 0.35 pt", abs(sh["sum_ret_pct"] / sh["n"] - (-1.25)) <= 0.35, f"({sh['sum_ret_pct']/sh['n']:+.2f})")
 check("short shadow trade count within 8% of the research short-only sim (400)", abs((sh["n"] + len(st["shorts"])) - 400) <= 32, f"({sh['n'] + len(st['shorts'])})")
 

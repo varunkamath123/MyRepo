@@ -48,6 +48,14 @@ Rules (research/stk_triggers.py, stk_expectancy.py; same definitions)
           double counted. Why: futures_v2/research/stock_rotation_lab.py (H28): 14.9 years, 3 and 5 slots, swapping stale holders for fresh signals lifted CAGR / Sharpe
           (15.8% / 0.83 -> 19.3% / 0.95 and 18.2% / 1.03 -> 20.6% / 1.15) and the replacement beat the dropped stock over the next 20 sessions in both halves; the LOSER and
           LAGGARD variants did not pass. Caveats: survivorship, drawdown ~3 points worse, whole-life forward yield of stale holders equals a fresh signal's (Part 1).
+  MARGIN-AWARE CAPITAL ACCOUNT (since Nov 30 2026, tag kronos-fut-v1.8-margin-cash): the capital ledger is run as a real Rs3.5L account. Equity = Rs3.5L + its realised
+          and open P&L; margin = MARGIN_RATE (18%, SPAN + exposure: the Upstox calculator gave 17.3-22.5% on Nov 30) x notional. A new capital slot is only granted if total margin
+          after it stays <= 80% of equity (MARGIN_MAX_FRAC); a stale rotation also frees margin. Nothing is force-closed: a day with equity below margin is flagged as a margin SHORTFALL
+          (a real broker would square off) and counted. Why: futures_v2 H35 -- the three live capital positions needed Rs457k of margin (131% of Rs3.5L) and 12-month replays of a
+          Rs3.5L account had a 10th-percentile result of about -60% even with a margin test. Positions already holding a slot are grandfathered.
+  CASH BOOK (unleveraged): CASH_SLOTS (5) positions of CASH_WEIGHT (20%) of current equity in the CASH stock (shares, not lots), delivery costs CASH_COST_PCT (0.25% round trip),
+          same signal, same stop / trail exits, stale rotation applies, no regime filter, strongest volume first. This is the form the 14-year 5 x 20% portfolio test (CAGR 19.2%, maxDD
+          -33%, flattered by survivorship) actually simulated and the one a Rs3.5L account can carry without margin; --seed-cash backfills it once from the open positions.
   BASE-EXIT SHADOW: every long also carries the OLD exits (channel 10 / 30 sessions) as a no-capital paper outcome on the same
           entry, so each closed trade has a paired "what the old rules would have paid" (base_exit_* / paired_gain_pct on EXIT).
   Short shadow: the mirror, with the OLD exits (price below the prior-20-session low on 1.5x volume; stop +2 ATR; exit above
@@ -103,7 +111,8 @@ UNIVERSE_FILE = HERE / "stock_universe.json"
 STATE_FILE    = HERE / "stock_state.json"
 TRADES_LOG    = HERE / "stock_trades.jsonl"
 SIGNALS_LOG   = HERE / "stock_signals.jsonl"
-BOOKS         = ("signal", "capital", "short_shadow", "risk", "base_shadow")
+ACCOUNT_LOG   = HERE / "stock_account.jsonl"
+BOOKS         = ("signal", "capital", "short_shadow", "risk", "base_shadow", "cash")
 
 CHANNEL_IN, CHANNEL_OUT = 20, 10      # Donchian entry window; exit window of the OLD (base / short-shadow) rules (completed sessions)
 VOL_AVG, VOL_MULT       = 20, 1.5     # volume expansion vs prior-20-session average
@@ -114,6 +123,13 @@ BACKSTOP_DAYS           = 365         # LONG housekeeping backstop (calendar day
 ROTATE_STALE            = True        # when a new signal finds the capital (3) or risk (5) ledger full, free a slot from the weakest STALE holder. Revert: False
 STALE_MIN_HELD          = 15          # sessions held (incl. today) before a position can be called stale
 STALE_PEAK_ATR          = 1.5         # stale = peak gain since entry still below this many entry-ATRs
+CAPITAL_ACCOUNT         = 350_000     # the capital ledger run as a REAL account: equity = this + its realised + open P&L (Nov 30 2026)
+MARGIN_RATE             = 0.18        # SPAN + exposure as a share of futures notional (Upstox calculator, Nov 30: 17.3-22.5%; futures_v2/review/margin_check.py)
+MARGIN_MAX_FRAC         = 0.80        # a new capital-ledger position only if total margin after it <= 80% of the account's equity
+CASH_CAPITAL            = 350_000     # the unleveraged cash-equity ledger (what the 14-year 5 x 20% portfolio test actually modelled)
+CASH_SLOTS              = 5
+CASH_WEIGHT             = 0.20        # of current equity per position
+CASH_COST_PCT           = 0.0025      # delivery round trip: STT 0.1% each way, stamp duty, exchange and DP charges (approximation)
 COST_PCT                = 0.0010      # round trip, deducted at exit
 MAX_SLOTS               = 3           # capital-book concurrency (Rs3.5L of margin)
 LIVE_VOLUME_ADJ         = 1.03        # 15:25 volume is ~97% of the day: approximation
@@ -148,6 +164,8 @@ class StockPos:
     base_exit_reason: Optional[str] = None
     capital_rotated_date: Optional[str] = None   # stale rotation: when this position left the CAPITAL ledger (it stays in the signal ledger)
     risk_rotated_date: Optional[str] = None      # ... and the RISK ledger
+    cash_shares: int = 0                         # > 0 = also in the unleveraged CASH ledger, this many shares (priced on the cash stock)
+    cash_rotated_date: Optional[str] = None      # ... and when it left the CASH ledger through stale rotation
 
 
 def _empty_stats() -> dict:
@@ -267,6 +285,8 @@ def _stale_victim(positions: dict, data: dict, today: str, ledger: str) -> Optio
             continue
         if ledger == "risk" and p.get("risk_lots", 0) <= 0:
             continue
+        if ledger == "cash" and p.get("cash_shares", 0) <= 0:
+            continue
         d = data.get(sym)
         if d is None or p["entry_date"] == today or p.get("side", 1) != 1:
             continue
@@ -286,9 +306,12 @@ def _rotate_out(st: dict, sym: str, ledger: str, px: float, today: str, nifty_no
     """Close the position in ONE ledger ('capital' or 'risk') at today's price to free its slot for `replaced_by`.  The position stays open in the signal ledger
     (the unrotated control) and keeps running under the trail; the ledger's P&L is booked here, so its later exit must not book it again (slot / risk_lots are cleared)."""
     p = st["positions"][sym]; pos = StockPos(**p)
-    mult = pos.risk_lots if ledger == "risk" else 1
-    gross = (px - pos.entry_price) * pos.lot; cost = COST_PCT * pos.entry_price * pos.lot; net = gross - cost
-    ret_pct = ((px - pos.entry_price) / pos.entry_price - COST_PCT) * 100
+    if ledger == "cash":                                     # cash ledger: shares of the cash stock, delivery costs
+        qty, mult, cpct = pos.cash_shares, 1, CASH_COST_PCT
+    else:                                                    # futures ledgers: one lot (x risk lots for the risk ledger)
+        qty, mult, cpct = pos.lot, (pos.risk_lots if ledger == "risk" else 1), COST_PCT
+    gross = (px - pos.entry_price) * qty; cost = cpct * pos.entry_price * qty; net = gross - cost
+    ret_pct = ((px - pos.entry_price) / pos.entry_price - cpct) * 100
     nret = ((nifty_now / pos.nifty_entry - 1) * 100) if (nifty_now and pos.nifty_entry) else None
     hedged = (ret_pct - nret - HEDGE_COST_PCT * 100) if nret is not None else None
     s_ = st["stats"][ledger]
@@ -298,17 +321,80 @@ def _rotate_out(st: dict, sym: str, ledger: str, px: float, today: str, nifty_no
     s_["rotated"] = s_.get("rotated", 0) + 1
     if ledger == "capital":
         p["slot"] = False; p["capital_rotated_date"] = today
+    elif ledger == "cash":
+        p["cash_shares"] = 0; p["cash_rotated_date"] = today
     else:
         p["risk_lots"] = 0; p["risk_rotated_date"] = today
     held = int(max(0, (pd.Timestamp(today) - pd.Timestamp(pos.entry_date)).days))
     rec = {"event": "ROTATE_OUT", "book": ledger, "symbol": sym, "direction": "LONG", "entry_date": pos.entry_date, "entry_price": pos.entry_price,
            "rotate_date": today, "rotate_price": px, "replaced_by": replaced_by, "calendar_days_held": held, "ret_pct": ret_pct, "pnl_inr": net,
-           "pnl_ledger_inr": net * mult, "lots": mult, "hedged_ret_pct": hedged, "peak_ret_pct": ((p.get("hwm") or pos.entry_price) / pos.entry_price - 1) * 100,
+           "pnl_ledger_inr": net * mult, "lots": mult, "qty": qty, "hedged_ret_pct": hedged, "peak_ret_pct": ((p.get("hwm") or pos.entry_price) / pos.entry_price - 1) * 100,
            "still_open_in_signal_ledger": True}
     events.append(rec)
     if write_logs:
         _append(TRADES_LOG, rec)
     log.info("[%s] ROTATE OUT of the %s ledger @ %.2f (%+.2f%%, stale after %d calendar days) to make room for %s; stays in the signal ledger", sym, ledger, px, ret_pct, held, replaced_by)
+
+
+def _mark(data: dict, sym: str, p: dict) -> float:
+    d = data.get(sym)
+    return d["px"] if d is not None else p["entry_price"]
+
+
+def _capital_account(st: dict, data: dict) -> tuple:
+    """(equity, margin used) of the capital ledger run as a real CAPITAL_ACCOUNT: equity = account + realised ledger P&L + open P&L marked at today's price;
+    margin = MARGIN_RATE x the notional of the positions holding a capital slot."""
+    eq = CAPITAL_ACCOUNT + st["stats"]["capital"]["pnl_inr"]; margin = 0.0
+    for sym, p in st["positions"].items():
+        if p.get("slot"):
+            px = _mark(data, sym, p); eq += (px - p["entry_price"]) * p["lot"]; margin += MARGIN_RATE * px * p["lot"]
+    return eq, margin
+
+
+def _risk_account(st: dict, data: dict) -> tuple:
+    eq = RISK_CAPITAL + st["stats"]["risk"]["pnl_inr"]; margin = 0.0
+    for sym, p in st["positions"].items():
+        if p.get("risk_lots", 0) > 0:
+            px = _mark(data, sym, p); q = p["risk_lots"] * p["lot"]; eq += (px - p["entry_price"]) * q; margin += MARGIN_RATE * px * q
+    return eq, margin
+
+
+def _cash_account(st: dict, data: dict) -> dict:
+    """The unleveraged cash ledger: equity (cash + shares at today's price), cost basis invested, free cash and the number of positions."""
+    held = [(s, p) for s, p in st["positions"].items() if p.get("cash_shares", 0) > 0]
+    realised = st["stats"]["cash"]["pnl_inr"]
+    invested = sum(p["cash_shares"] * p["entry_price"] for s, p in held)
+    unreal = sum(p["cash_shares"] * (_mark(data, s, p) - p["entry_price"]) for s, p in held)
+    return {"n": len(held), "equity": CASH_CAPITAL + realised + unreal, "invested": invested, "free": CASH_CAPITAL + realised - invested}
+
+
+def _cash_shares_for(acct: dict, px: float) -> int:
+    """Shares to buy: CASH_WEIGHT of equity, never more than the free cash."""
+    return int(min(CASH_WEIGHT * acct["equity"], acct["free"]) // px) if px > 0 else 0
+
+
+def seed_cash_ledger(st: dict, entries: list) -> int:
+    """One-time backfill of the cash ledger from the ENTRY records of positions that are still open (nothing has closed yet): each entry date's signals are taken
+    strongest volume first at 20% of the account, up to CASH_SLOTS, at their recorded entry prices (equity approximated by CASH_CAPITAL, no marks).  Returns the number seeded, -1 if trades have closed."""
+    if st["stats"]["signal"]["n"] > 0 or st["stats"]["cash"]["n"] > 0:
+        return -1
+    by_date = {}
+    for e in entries:
+        p = st["positions"].get(e.get("symbol"))
+        if e.get("event") == "ENTRY" and e.get("book") == "long" and p is not None and p["entry_date"] == e["entry_date"]:
+            by_date.setdefault(e["entry_date"], []).append(e)
+    n = 0
+    for dte in sorted(by_date):
+        for e in sorted(by_date[dte], key=lambda r: -float(r.get("volx", 0))):
+            p = st["positions"][e["symbol"]]
+            if p.get("cash_shares", 0) > 0:
+                continue
+            held = [q for q in st["positions"].values() if q.get("cash_shares", 0) > 0]
+            equity = CASH_CAPITAL + st["stats"]["cash"]["pnl_inr"]; free = equity - sum(q["cash_shares"] * q["entry_price"] for q in held)
+            shares = int(min(CASH_WEIGHT * equity, free) // p["entry_price"])
+            if len(held) < CASH_SLOTS and shares >= 1:
+                p["cash_shares"] = shares; n += 1
+    return n
 
 
 def run_day(st: dict, universe: list[dict], data: dict, today: str, vol_adj: float = LIVE_VOLUME_ADJ,
@@ -383,6 +469,14 @@ def run_day(st: dict, universe: list[dict], data: dict, today: str, vol_adj: flo
                 s_["n"] += 1; s_["wins"] += 1 if net > 0 else 0
                 s_["pnl_inr"] += net * pos.risk_lots; s_["cost_inr"] += cost * pos.risk_lots; s_["sum_ret_pct"] += ret_pct
                 s_["sum_hedged_pct"] += hedged if hedged is not None else 0.0
+            cash_net = 0.0
+            if side == 1 and pos.cash_shares > 0:                                   # unleveraged cash ledger: shares of the cash stock, delivery costs
+                cash_net = (d["px"] - pos.entry_price) * pos.cash_shares - CASH_COST_PCT * pos.entry_price * pos.cash_shares
+                cret = ((d["px"] - pos.entry_price) / pos.entry_price - CASH_COST_PCT) * 100
+                s_ = st["stats"]["cash"]
+                s_["n"] += 1; s_["wins"] += 1 if cash_net > 0 else 0
+                s_["pnl_inr"] += cash_net; s_["cost_inr"] += CASH_COST_PCT * pos.entry_price * pos.cash_shares; s_["sum_ret_pct"] += cret
+                s_["sum_hedged_pct"] += (cret - nret - HEDGE_COST_PCT * 100) if nret is not None else 0.0
             rec = {"event": "EXIT", "book": bname, "symbol": sym, "direction": "LONG" if side == 1 else "SHORT",
                    "entry_date": pos.entry_date, "entry_price": pos.entry_price, "exit_date": today, "exit_price": d["px"],
                    "exit_reason": reason, "lot": pos.lot, "slot": pos.slot, "pnl_gross_inr": gross, "cost_inr": cost,
@@ -390,7 +484,8 @@ def run_day(st: dict, universe: list[dict], data: dict, today: str, vol_adj: flo
                    "nifty_ret_pct": nret, "hedged_ret_pct": hedged, "regime_above200": pos.regime_above200,
                    "volx": pos.volx, "kronos_dir": pos.kronos_dir, "kronos_conf": pos.kronos_conf,
                    "risk_lots": pos.risk_lots, "pnl_risk_inr": net * pos.risk_lots,
-                   "capital_rotated_date": pos.capital_rotated_date, "risk_rotated_date": pos.risk_rotated_date}
+                   "capital_rotated_date": pos.capital_rotated_date, "risk_rotated_date": pos.risk_rotated_date,
+                   "cash_shares": pos.cash_shares, "pnl_cash_inr": cash_net, "cash_rotated_date": pos.cash_rotated_date}
             if base:
                 rec.update(base)
             events.append(rec)
@@ -428,16 +523,23 @@ def run_day(st: dict, universe: list[dict], data: dict, today: str, vol_adj: flo
         for volx, sym, ev in sorted(cands[side], reverse=True):            # strongest volume first
             d = data[sym]
             slot = False
-            cap_victim = risk_victim = None
+            cap_victim = risk_victim = cash_victim = None
             if side == 1:
-                slot = regime_ok and open_slots < MAX_SLOTS
+                cap_eq, cap_margin = _capital_account(st, data)
+                new_margin = MARGIN_RATE * d["px"] * lots[sym]
+                margin_ok = cap_margin + new_margin <= MARGIN_MAX_FRAC * cap_eq   # the Rs3.5L account must be able to carry it
+                slot = regime_ok and open_slots < MAX_SLOTS and margin_ok
                 if slot:
                     open_slots += 1
-                elif regime_ok and ROTATE_STALE:                           # all capital slots taken: free one from the weakest stale holder
+                elif regime_ok and ROTATE_STALE:                           # no slot or no margin room: free one from the weakest stale holder
                     cap_victim = _stale_victim(st["positions"], data, today, "capital")
                     if cap_victim:
-                        _rotate_out(st, cap_victim, "capital", data[cap_victim]["px"], today, nifty_now, sym, write_logs, events)
-                        slot = True                                         # one out, one in: open_slots is unchanged
+                        vm = MARGIN_RATE * data[cap_victim]["px"] * st["positions"][cap_victim]["lot"]
+                        if cap_margin - vm + new_margin <= MARGIN_MAX_FRAC * cap_eq:
+                            _rotate_out(st, cap_victim, "capital", data[cap_victim]["px"], today, nifty_now, sym, write_logs, events)
+                            slot = True                                     # one out, one in: open_slots is unchanged
+                        else:
+                            cap_victim = None                               # freeing it would not make the margin fit
             kd = kc = None
             if side == 1 and kronos_fn is not None:
                 try:
@@ -462,9 +564,24 @@ def run_day(st: dict, universe: list[dict], data: dict, today: str, vol_adj: flo
                             risk_victim = None
                 if fits:
                     risk_lots = want
+            cash_shares = 0
+            if side == 1:                                                   # cash ledger: unleveraged, 5 x 20% of equity, priced on the cash stock
+                ca = _cash_account(st, data); shares = _cash_shares_for(ca, d["px"])
+                if (ca["n"] >= CASH_SLOTS or shares < 1) and ROTATE_STALE:  # full or short of cash: free room from the weakest stale cash holder, but only if it then fits
+                    cash_victim = _stale_victim(st["positions"], data, today, "cash")
+                    if cash_victim:
+                        vp = st["positions"][cash_victim]; vpx = data[cash_victim]["px"]
+                        after = {"equity": ca["equity"], "free": ca["free"] + vp["cash_shares"] * (vpx - CASH_COST_PCT * vp["entry_price"])}   # proceeds less the round-trip cost
+                        if _cash_shares_for(after, d["px"]) >= 1:
+                            _rotate_out(st, cash_victim, "cash", vpx, today, nifty_now, sym, write_logs, events)
+                            ca = _cash_account(st, data); shares = _cash_shares_for(ca, d["px"])
+                        else:
+                            cash_victim = None
+                if ca["n"] < CASH_SLOTS and shares >= 1:
+                    cash_shares = shares
             pos = StockPos(symbol=sym, entry_date=today, entry_price=d["px"], atr=ev["atr"], lot=lots[sym], slot=slot,
                            volx=round(volx, 3), kronos_dir=kd, kronos_conf=(round(kc, 3) if kc is not None else None),
-                           side=side, nifty_entry=nifty_now, regime_above200=above200, risk_lots=risk_lots, hwm=d["px"])
+                           side=side, nifty_entry=nifty_now, regime_above200=above200, risk_lots=risk_lots, hwm=d["px"], cash_shares=cash_shares)
             book[sym] = asdict(pos)
             rec = {"event": "ENTRY", "book": bname, "symbol": sym, "direction": "LONG" if side == 1 else "SHORT",
                    "entry_date": today, "entry_price": d["px"], "atr": ev["atr"], "stop": d["px"] - side * STOP_ATR * ev["atr"],
@@ -472,7 +589,9 @@ def run_day(st: dict, universe: list[dict], data: dict, today: str, vol_adj: flo
                    "hi20": ev["hi_in"], "lo20": ev["lo_in"], "nifty": nifty_now, "regime_above200": above200,
                    "capital_blocked_by_regime": (side == 1 and not regime_ok), "risk_lots": risk_lots,
                    "exit_rule": "trail4" if side == 1 else "channel10_30d",
-                   "rotated_out_for_capital": cap_victim, "rotated_out_for_risk": risk_victim,
+                   "rotated_out_for_capital": cap_victim, "rotated_out_for_risk": risk_victim, "rotated_out_for_cash": cash_victim,
+                   "cash_shares": cash_shares, "cash_notional": cash_shares * d["px"],
+                   "capital_margin_est": (MARGIN_RATE * d["px"] * lots[sym]) if side == 1 else None,
                    "kronos_dir": kd, "kronos_conf": pos.kronos_conf,
                    "kronos_agrees": (kd == "LONG") if kd is not None else None}
             events.append(rec)
@@ -481,6 +600,21 @@ def run_day(st: dict, universe: list[dict], data: dict, today: str, vol_adj: flo
             log.info("[%s] %sENTRY %s @ %.2f  volx=%.2f  stop=%.2f  lot=%d  slot=%s  risk_lots=%d%s  kronos=%s/%s",
                      sym, "SHADOW " if side == -1 else "", rec["direction"], d["px"], volx, rec["stop"], pos.lot, slot, risk_lots,
                      " (regime below 200-DMA: signal book only)" if rec["capital_blocked_by_regime"] else "", kd, pos.kronos_conf)
+    # end-of-run account snapshot: equity, margin used and any shortfall for the capital account, the unleveraged cash ledger and the risk ledger
+    ceq, cmg = _capital_account(st, data); ca = _cash_account(st, data); req, rmg = _risk_account(st, data)
+    snap = {"date": today,
+            "capital": {"equity": ceq, "margin_used": cmg, "margin_pct_of_equity": (cmg / ceq * 100) if ceq > 0 else None, "shortfall": ceq < cmg,
+                        "positions": sum(1 for p in st["positions"].values() if p.get("slot"))},
+            "cash": {"equity": ca["equity"], "invested": ca["invested"], "free": ca["free"], "positions": ca["n"]},
+            "risk": {"equity": req, "margin_used": rmg, "margin_pct_of_equity": (rmg / req * 100) if req > 0 else None}}
+    st["account"] = snap
+    if ceq < cmg:
+        cs = st["stats"]["capital"]
+        if cs.get("last_shortfall_date") != today:
+            cs["shortfall_days"] = cs.get("shortfall_days", 0) + 1; cs["last_shortfall_date"] = today
+        log.warning("CAPITAL ACCOUNT MARGIN SHORTFALL: equity Rs%.0f < margin Rs%.0f (a real broker would be squaring positions off)", ceq, cmg)
+    if write_logs:
+        _append(ACCOUNT_LOG, snap)
     return events
 
 
@@ -610,7 +744,8 @@ def print_status(st: dict):
                       (f"CAPITAL BOOK long, max {MAX_SLOTS} open, NIFTY > 200-DMA", "capital"),
                       ("SHORT SHADOW mirrored shorts, no capital", "short_shadow"),
                       (f"RISK BOOK equal-risk sizing, max {RISK_MAX_POS}, Rs{RISK_CAPITAL/1e5:.0f}L", "risk"),
-                      ("BASE-EXIT SHADOW same entries, OLD exits (paired with the signal book)", "base_shadow")):
+                      ("BASE-EXIT SHADOW same entries, OLD exits (paired with the signal book)", "base_shadow"),
+                      (f"CASH BOOK unleveraged, {CASH_SLOTS} x {CASH_WEIGHT:.0%} of Rs{CASH_CAPITAL/1e5:.1f}L, cash prices", "cash")):
         s = st["stats"][key]
         if key == "risk" and s["n"]:
             print(f"  {name}: {s['n']} closed, win {s['wins']/s['n']*100:.0f}%, net INR {s['pnl_inr']:+,.0f} = {s['pnl_inr']/RISK_CAPITAL*100:+.2f}% of capital; "
@@ -621,18 +756,28 @@ def print_status(st: dict):
                   f"beta-hedged {s['sum_hedged_pct']/s['n']:+.2f}%/trade" + (f"; {s['rotated']} closed by stale rotation" if s.get("rotated") else ""))
         else:
             print(f"  {name}: no closed trades yet")
+    a = st.get("account")
+    if a:
+        c, k, r = a["capital"], a["cash"], a["risk"]
+        print(f"  ACCOUNTS as of {a['date']}:")
+        print(f"    capital account Rs{CAPITAL_ACCOUNT/1e5:.1f}L: equity Rs{c['equity']:,.0f}, margin used Rs{c['margin_used']:,.0f} ({(c['margin_pct_of_equity'] or 0):.0f}% of equity, entry limit {MARGIN_MAX_FRAC:.0%}), "
+              f"{c['positions']} positions" + ("  ** MARGIN SHORTFALL: equity below margin **" if c["shortfall"] else "")
+              + (f"; shortfall days so far {st['stats']['capital'].get('shortfall_days', 0)}" if st["stats"]["capital"].get("shortfall_days") else ""))
+        print(f"    cash account    Rs{CASH_CAPITAL/1e5:.1f}L: equity Rs{k['equity']:,.0f} ({(k['equity'] / CASH_CAPITAL - 1) * 100:+.1f}%), invested Rs{k['invested']:,.0f} ({k['invested'] / max(k['equity'], 1) * 100:.0f}%), free cash Rs{k['free']:,.0f}, {k['positions']} of {CASH_SLOTS} positions")
+        print(f"    risk account    Rs{RISK_CAPITAL/1e5:.0f}L: equity Rs{r['equity']:,.0f}, margin used Rs{r['margin_used']:,.0f} ({(r['margin_pct_of_equity'] or 0):.0f}% of equity)")
     for title, book in (("OPEN (long)", st["positions"]), ("OPEN (short shadow)", st["shorts"])):
         if book:
             print(f"  {title}:")
             for sym, p in sorted(book.items()):
                 sd = p.get("side", 1)
                 print(f"    {sym:<12} entry {p['entry_date']} @ {p['entry_price']:.2f}  stop {p['entry_price'] - sd * STOP_ATR * p['atr']:.2f}  "
-                      f"lot {p['lot']}  {'CAPITAL' if p['slot'] else 'signal-only'}{'+RISK x' + str(p['risk_lots']) if p.get('risk_lots', 0) else ''}  volx {p['volx']:.2f}  "
+                      f"lot {p['lot']}  {'CAPITAL' if p['slot'] else 'signal-only'}{'+RISK x' + str(p['risk_lots']) if p.get('risk_lots', 0) else ''}{'+CASH x' + str(p['cash_shares']) + ' sh' if p.get('cash_shares', 0) else ''}  volx {p['volx']:.2f}  "
                       f"NIFTY>200DMA {p.get('regime_above200')}  kronos {p['kronos_dir']}/{p['kronos_conf']}"
                       + (f"  hwm {p['hwm']:.2f}" if p.get("hwm") and sd == 1 else "")
                       + (f"  [old exits would have closed {p['base_exit_date']} @ {p['base_exit_price']:.2f} ({p['base_exit_reason']})]" if p.get("base_exit_date") else "")
                       + (f"  [rotated out of CAPITAL {p['capital_rotated_date']}]" if p.get("capital_rotated_date") else "")
-                      + (f"  [rotated out of RISK {p['risk_rotated_date']}]" if p.get("risk_rotated_date") else ""))
+                      + (f"  [rotated out of RISK {p['risk_rotated_date']}]" if p.get("risk_rotated_date") else "")
+                      + (f"  [rotated out of CASH {p['cash_rotated_date']}]" if p.get("cash_rotated_date") else ""))
     if not st["positions"] and not st["shorts"]:
         print("  No open positions.")
     print(sep)
@@ -644,9 +789,19 @@ def main():
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--refresh-universe", action="store_true")
     ap.add_argument("--no-kronos", action="store_true")
+    ap.add_argument("--seed-cash", action="store_true", help="one-time backfill of the cash ledger from the open positions' ENTRY records (only while nothing has closed)")
     a = ap.parse_args()
     if a.refresh_universe:
         refresh_universe()
+    elif a.seed_cash:
+        st = _load_state()
+        entries = [json.loads(l) for l in TRADES_LOG.read_text().splitlines() if l.strip()] if TRADES_LOG.exists() else []
+        n = seed_cash_ledger(st, entries)
+        if n < 0:
+            print("not seeded: trades have already closed in the signal or cash ledger (the backfill is only valid before any close)")
+        else:
+            _save_state(st); print(f"seeded {n} open positions into the cash ledger")
+            print_status(st)
     elif a.status:
         print_status(_load_state())
     else:
