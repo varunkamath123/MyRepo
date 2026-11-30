@@ -69,3 +69,47 @@ E, M, H, wiped = sim(3, None)
 print("\n  AS DESIGNED, by year: equity at year end (Rs) and days in margin shortfall that year:")
 short = (E < M); yy = E.resample("YE").last(); sd = short.groupby(short.index.year).sum()
 print("    " + "  ".join(f"{y.year}: {v:,.0f} ({int(sd.get(y.year, 0))}d)" for y, v in yy.items()))
+
+
+# ---------------------------------------------------------------------------------------------------------------------------------------------------
+# PART 2: what would SOMEONE WHO STARTS WITH Rs3.5L at a random month have lived through?  Start the account on the first session of every month 2012-04 .. 2025-10, run 12 months, same rules.
+# Fixed before the run: 3 variants (AS DESIGNED, margin <= 80% of equity, 1 slot).  Reported over all start months: the median / 10th / 90th percentile of the 12-month result as a % of the Rs3.5L,
+# the lowest equity reached within the year, the share of starts that met a margin call, fell below 50% of the starting capital, or were wiped out.
+SIGS = {}
+for s, A in data.items():
+    for i in np.where(A["sig"])[0]: SIGS.setdefault(A["idx"][i], []).append((A["vr"][i], s))
+for d in SIGS: SIGS[d].sort(reverse=True)
+
+
+def sim2(start_i, horizon, slots, f):
+    pos, realized, lo, calls, wiped = {}, 0.0, CAP0, 0, False
+    for d in cal[start_i:start_i + horizon]:
+        exited = set()
+        for sym in list(pos):
+            p = pos[sym]; A = data[sym]; i = A["dmap"].get(d)
+            if i is None: continue
+            c = A["c"][i]; p["hc"] = max(p["hc"], c); p["last"] = c
+            if c <= p["ep"] - 2 * p["ea"] or c < p["hc"] - 4 * A["atr"][i]:
+                realized += N * (c / p["ep"] - 1) - COST * N; del pos[sym]; exited.add(sym)
+        for vr, sym in SIGS.get(d, ()):
+            if len(pos) >= slots: break
+            if sym in pos or sym in exited: continue
+            eq = CAP0 + realized + sum(N * (p["last"] / p["ep"] - 1) for p in pos.values())
+            if f is not None and RATE * N * (len(pos) + 1) > f * eq: continue
+            A = data[sym]; i = A["dmap"][d]; pos[sym] = dict(ep=A["c"][i], ea=A["atr"][i], hc=A["c"][i], last=A["c"][i])
+        for sym, p in pos.items():
+            i = data[sym]["dmap"].get(d)
+            if i is not None: p["last"] = data[sym]["c"][i]
+        eq = CAP0 + realized + sum(N * (p["last"] / p["ep"] - 1) for p in pos.values())
+        lo = min(lo, eq)
+        if eq < RATE * N * len(pos): calls += 1
+        if eq <= 0: wiped = True; eq = 0.0; break
+    return (eq - CAP0) / CAP0 * 100, lo / CAP0 * 100, calls, wiped
+
+
+starts = [i for i, d in enumerate(cal) if (i == 0 or cal[i - 1].month != d.month) and d >= pd.Timestamp("2012-04-01") and i + 252 < len(cal)]
+print(f"\nPART 2  {len(starts)} start months, 12 months each, Rs{CAP0:,.0f} account\n")
+print(f"  {'variant':<46}{'12m result % of capital: 10th':>30}{'median':>8}{'90th':>7}{'worst':>7}{'lowest equity % (median / worst)':>36}{'met a margin call':>19}{'fell below 50%':>16}{'wiped out':>11}")
+for name, slots, f in (("AS DESIGNED: 3 slots, no margin test", 3, None), ("3 slots, margin <= 80% of equity (~1-2 held)", 3, 0.8), ("1 slot", 1, 0.8)):
+    R = np.array([sim2(i, 252, slots, f) for i in starts], dtype=float)
+    print(f"  {name:<46}{np.percentile(R[:, 0], 10):>+30.0f}{np.median(R[:, 0]):>+8.0f}{np.percentile(R[:, 0], 90):>+7.0f}{R[:, 0].min():>+7.0f}{np.median(R[:, 1]):>22.0f} / {R[:, 1].min():<10.0f}{(R[:, 2] > 0).mean() * 100:>16.0f}%{(R[:, 1] < 50).mean() * 100:>15.0f}%{R[:, 3].mean() * 100:>10.0f}%")
