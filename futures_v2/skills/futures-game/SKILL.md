@@ -17,7 +17,7 @@ A paper experiment: does a discretionary pick beat the rules, and how does Claud
 1. Close within 0-3% BELOW the 20-day high that tomorrow's signal would use (the last 19 completed highs plus today's high).
 2. Close above its 50-day and its 200-day average.
 3. Rank by the 20-session return relative to NIFTY; the top name is the pick. Script: `futures_v2/review/pick_screen.py` (prints the top ten and the pick; run it, do not eyeball it).
-Current declared pick: claude-1 = BAJAJHLDNG (declared 2026-11-30 19:22 IST).
+The Nov 30 close run (NIFTY 100) ranked BAJAJHLDNG, RELIANCE, ENRIN, BANKBARODA, DLF, BSE, GAIL, UNIONBANK, POWERINDIA, BOSCHLTD; with the futures-eligibility restriction the top name is RELIANCE. New rounds: add the F&O restriction to `pick_screen.py` (names with a stock future) BEFORE running it.
 
 ## Entry and exit conventions (same as the stock book)
 - Entry: the last trade at or before 15:14 IST on the first session on/after the declaration (declared before 15:00 IST on a weekday = same day, otherwise next weekday).
@@ -27,8 +27,9 @@ Current declared pick: claude-1 = BAJAJHLDNG (declared 2026-11-30 19:22 IST).
 
 ## Contest rules (refined Nov 30; the game is now Claude vs the user on net P&L at the Dec 31 2026 close)
 - Objective: the best EXPECTED net P&L, honestly. No variance gaming, no hindsight. Say plainly that beating the user is mostly luck (about a coin flip); no signal in the project's tests ranks which stock does best.
-- The pick stays claude-1 = BAJAJHLDNG: nothing in the evidence favours another name, and swapping only because the user challenged it would be reacting, not reasoning. Facts to disclose: about Rs39 crore/day traded (RELIANCE about Rs2,800 crore), not in F&O, ATR about 3%; irrelevant at a Rs3.5L position.
-- Costs: picks are CASH trades, net returns use 0.25% round trip for BOTH sides (tracker COST), compared on equal notional, as % return.
+- THE GAME IS ABOUT FUTURES PICKS (user clarification, Dec 1): the pick is a stock FUTURE, entered and marked on the contract (`--futures`), with the stop / trail and ATR judged on the underlying stock as in the stock book. The screen therefore only considers stocks that have a future (F&O). The first declaration, BAJAJHLDNG (a cash-only name), was cancelled before entry for that reason (claude-1, no trade).
+- Current pick: claude-2 = RELIANCE FUT 25 JAN 27 (next-month contract; the near-month Dec 29 expiry falls inside the game and a roll is avoided), declared 2026-12-01 10:39 IST, entry at the 15:14 price the same day. Disclose the carry: a long next-month future pays the premium decay (RELIANCE next-month premium was about 1.4-1.6% over cash, so roughly -0.8% by Dec 31 on top of the stock's move).
+- Costs: FUTURES picks net 0.10% round trip (the stock book's assumption), cash picks 0.25%; compared on equal notional, as % return.
 - One position at a time. Exit any time inside a live conversation (declared, timestamped, with a reason). No re-entry unless the user agrees (ask them; a single declared re-entry is the natural proposal). With several picks, the scoreboard compounds that owner's picks in order, flat in between.
 - Integrity: rules are changed only before entry or with the user's agreement, always logged in the journal; never use a rule change that favours Claude after seeing prices. The user declares their pick privately before 15:00 IST on Dec 1.
 
@@ -37,7 +38,7 @@ Current declared pick: claude-1 = BAJAJHLDNG (declared 2026-11-30 19:22 IST).
 KEY="/c/Users/Varun Kamath/Downloads/kronos-futures-key.pem"
 ssh -i "$KEY" -o StrictHostKeyChecking=no ec2-user@15.252.13.195 'cd /opt/kronos_bot/repo && source /opt/kronos_bot/venv/bin/activate && git pull -q origin master && python3 futures_v2/review/pick_tracker.py <args>'
 ```
-Tracker args: `--update --report` (mark everything and print), `--report`, `--add claude SYMBOL --note "..."`, `--add user SYMBOL`, `--exit claude-1 --reason "..."`, `--final --as-of 2026-12-31`, `--self-report user SYMBOL ENTRY_PRICE LAST_PRICE --entry-date YYYY-MM-DD --last-date YYYY-MM-DD`. State file `/opt/kronos_bot/data/picks/picks_state.json`, log `/opt/kronos_bot/logs/pick_tracker.log`. Screen: `python3 futures_v2/review/pick_screen.py`.
+Tracker args: `--update --report` (mark everything and print), `--report`, `--add claude SYMBOL --futures --month next --note "..."` (futures pick; omit `--futures` only for a cash pick), `--add user SYMBOL --futures`, `--exit claude-1 --reason "..."`, `--final --as-of 2026-12-31`, `--self-report user SYMBOL ENTRY_PRICE LAST_PRICE --entry-date YYYY-MM-DD --last-date YYYY-MM-DD`. State file `/opt/kronos_bot/data/picks/picks_state.json`, log `/opt/kronos_bot/logs/pick_tracker.log`. Screen: `python3 futures_v2/review/pick_screen.py`.
 After any declaration, exit or scoreboard, add the result to `futures_v2/journal.md`, commit and push (`git pull origin master --no-rebase` first; commit messages end with the Co-Authored-By line given in the session).
 
 ## What to say when presenting
