@@ -161,7 +161,32 @@ OVN_PRIMARY_TOLERANCE_MIN = 3     # a primary sample later than this is recorded
 OVN_SAMPLE_TOLERANCE_MIN = 2
 OVN_MAX_HOLD_DAYS = 6             # an entry with no exit session inside this many calendar days is abandoned
 VIX_SYMBOL = 'NSE:INDIAVIX-INDEX'
-OI_SOURCE = 'fyers'              # 'fyers' | 'nse'. Where the GATE reads its chain from. 'fyers' = the broker's option
+
+# ── NIFTY weekly premium shadow (2026-12-01, owner's request: a strategy that scales with capital) ──
+# Virtual, no orders, independent of the BANKNIFTY strategy. Each session at PREM_ENTRY_TIME it 'opens' NIFTY weekly
+# straddle / strangle / iron fly / iron condor (strikes sized from the ATM straddle) and marks every leg every
+# PREM_MARK_EVERY_MIN minutes to expiry, both sides, real bid/ask, exact costs. PRIMARY = iron condor SHORT held to
+# PREM_EXIT_TIME on expiry day. See bnf_premium.py and EVALUATION.md (amendment 2026-12-01).
+SHADOW_PREMIUM_ENABLED = True
+PREM_INDEX_SYMBOL = 'NSE:NIFTY50-INDEX'
+PREM_LOT_SIZE = 65                # NIFTY lot since Jan 2026
+PREM_LOTS = 1
+PREM_STRIKE_GAP = 50
+PREM_ENTRY_TIME = '15:20'         # pre-registered
+PREM_ENTRY_TOLERANCE_MIN = 3
+PREM_MIN_DTE = 1                  # calendar days; on expiry day the NEXT weekly is used
+PREM_SHORT_MULT = 1.0             # condor/strangle short strikes at ATM +- this x the ATM straddle (~0.8 sigma to expiry)
+PREM_WING_POINTS = 200            # condor wings this far beyond the short strikes
+PREM_EXIT_TIME = '15:20'          # pre-registered: close on expiry day at this mark (before settlement: no exercise STT)
+PREM_MARK_EVERY_MIN = 5
+PREM_FIRST_MARK = '09:20'
+PREM_LAST_MARK = '15:25'
+PREM_MARK_TOLERANCE_MIN = 2       # a slot not marked within this many minutes is skipped (and simply absent)
+PREM_TP_FRAC = 0.5                # exploratory rule: take profit at +50% of the credit ...
+PREM_SL_FRAC = 1.0                # ... or stop at a loss equal to the credit (closing cost = 2 x credit)
+PREM_CHAIN_STRIKES = 25           # optionchain strikecount: +/- 25 strikes of 50 = +/- 1,250 points
+PREM_QUOTE_BATCH = 50             # Fyers quotes accepts up to 50 symbols per request
+OI_SOURCE = 'fyers'             # 'fyers' | 'nse'. Where the GATE reads its chain from. 'fyers' = the broker's option
                                   # chain for the series the bot actually TRADES (the next monthly on the nearest
                                   # series' expiry day), ~77 calls/day. 'nse' = NSE's public page, which only ever
                                   # returns the NEAREST expiry. NSE is still recorded either way (it alone has IV).
@@ -219,7 +244,8 @@ PREMIUM_PCT_PER_INDEX_PCT = 71.4
 # ── execution realism (paper fills must not flatter) ─────────────────────────
 SLIPPAGE_PCT = 0.005              # fill 0.5% worse than LTP when no bid/ask given
 BROKERAGE_PER_ORDER = 20.0
-STT_SELL_PCT = 0.001              # on option SELL premium value
+STT_SELL_PCT = 0.0015             # on option SELL premium value. 0.15% since 2026-04-01 (Budget 2026; was 0.10%,
+                                  # which this file still said until 2026-12-01: costs were understated ~Rs18/trade)
 EXCH_TXN_PCT = 0.0003503          # on option premium turnover
 GST_PCT = 0.18                    # on brokerage + exchange charge
 STAMP_BUY_PCT = 0.00003
@@ -300,6 +326,19 @@ def validate() -> list:
             p.append('OVN_EXIT_PRIMARY must be one of OVN_EXIT_SAMPLES')
         if OVN_LOTS < 1 or OVN_WING_POINTS < 0:
             p.append('OVN_LOTS must be >= 1 and OVN_WING_POINTS >= 0')
+    if SHADOW_PREMIUM_ENABLED:
+        if not ('15:00' <= PREM_ENTRY_TIME <= '15:25'):
+            p.append('PREM_ENTRY_TIME must be between 15:00 and 15:25')
+        if not (PREM_FIRST_MARK <= PREM_EXIT_TIME <= PREM_LAST_MARK <= '15:29'):
+            p.append('PREM_EXIT_TIME must lie inside the marking window, which must end by 15:29')
+        if PREM_MIN_DTE < 1 or PREM_LOTS < 1 or PREM_WING_POINTS <= 0 or PREM_SHORT_MULT <= 0:
+            p.append('PREM_MIN_DTE, PREM_LOTS, PREM_WING_POINTS and PREM_SHORT_MULT must be positive')
+        if PREM_MARK_EVERY_MIN < 1 or PREM_MARK_TOLERANCE_MIN >= PREM_MARK_EVERY_MIN:
+            p.append('PREM_MARK_TOLERANCE_MIN must be shorter than PREM_MARK_EVERY_MIN')
+        if not (0 < PREM_TP_FRAC < 1) or PREM_SL_FRAC <= 0:
+            p.append('PREM_TP_FRAC must be in (0,1) and PREM_SL_FRAC positive')
+        if not (3 <= PREM_QUOTE_BATCH <= 50):
+            p.append('PREM_QUOTE_BATCH must be 3..50 (Fyers limit)')
     if OI_GATE_ENABLED and not (OI_USE_PCR or OI_USE_WALLS):
         p.append('OI_GATE_ENABLED with neither OI_USE_PCR nor OI_USE_WALLS gates nothing')
     if PAPER_TRADE_MODE is not True:

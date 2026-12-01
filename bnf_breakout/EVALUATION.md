@@ -269,3 +269,58 @@ sampled: the runner is idle then, and whether Fyers serves option quotes in pre-
 
 **Consequences.** None for the verdict on the real strategy: the arm never touches the position, state or trade log (a test
 asserts the real trades are identical with it on or off).
+
+## Amendment 2026-12-01: NIFTY weekly premium shadow (selling side), and an STT correction
+
+**What.** A fourth virtual arm, `bnf_premium.py`, owner's request for "a strategy that scales with capital". Every session at
+15:20 it reads the NIFTY weekly chain (nearest expiry at least 1 calendar day away; on expiry day, next week's) and opens,
+virtually, four structures sized from the ATM straddle's mid price S: straddle, strangle at ATM +- S, iron fly (straddle + wings
+at +- S) and iron condor (strangle + wings 200 points beyond). Every leg is marked every 5 minutes to expiry (one request for all
+open legs; the full quote set is logged to `bnf_premium_path_<date>.jsonl` so any exit rule can be replayed). One
+`premium_result` record per position: both sides of every structure at the expiry-day 15:20 mark, at the next session's 09:20
+(the overnight piece alone), and under a take-profit +50% / stop -100%-of-credit rule, all at real bid/ask with exact costs; the
+maximum loss of the defined-risk structures; path extremes; implied vs realised move. About 80 requests a day, non-essential.
+Review: `research/premium_review.py <logs>`.
+
+**Why.** The long-premium record in this project has one structural explanation: 90.7% of the old bot's entries bought
+volatility the index did not deliver (median 34% overpayment), and even a perfect direction call leaves 70-75% of BANKNIFTY
+entries unable to reach break-even. The seller is paid that gap. NIFTY weekly is the deepest index-option market here, so it is
+the side and the market that could take more capital. A 6-session phantom short iron fly (Oct 2026, old bot, LTP-marked,
+intraday) exists but is far too small to say anything. Expired contracts cannot be fetched from Fyers and the owner chose not to
+use Breeze, so the measurement is forward only.
+
+**Pre-registered rule.**
+- Judged: iron condor SHORT, 15:20 entry -> 15:20 close on expiry day. Nothing else.
+- Evaluable at >= 60 entries over >= 12 distinct expiries (about 12 weeks). Before that: DESCRIPTIVE ONLY.
+- "Worth a small live test" only if the 95% CI of mean net P&L per entry is above 0 (bootstrap resampling WHOLE expiry weeks,
+  since entries into one expiry share its outcome) AND both chronological halves (by expiry) are above 0.
+- Every other structure, side, exit and DTE cut is exploratory; a different choice is judged only on entries after it is made.
+- A pass means a small live test with the maximum loss fixed in advance, never sizing up: the sample will rarely contain a crash
+  week, and the naked straddle/strangle have no loss cap.
+
+**STT correction (bug fix, applies to every arm and the real strategy from 2026-12-01).** `STT_SELL_PCT` was 0.10%; the rate on
+option sell premium has been 0.15% since 2026-04-01 (Budget 2026). Costs were understated by ~Rs18 per BANKNIFTY round trip
+(~Rs500 over the 28 trades since Oct 22). Past records are not rewritten; the 30-trade verdict should subtract ~Rs18 x n.
+
+**Consequences.** None for the verdict on the real strategy beyond the STT note: the arm never touches the position, state or
+trade log (a test asserts the real trades are identical with it on or off).
+
+### Result 2026-12-01: GARCH "buy volatility when it is cheap" - FAILED (research/garch_vrp_study.py)
+
+Pre-registration committed (9f77d09) before the first run. NIFTY daily 2011-2026, India VIX, 184 non-overlapping 21-day
+windows. (Run 1 printed "n<30" in the verdict line because the summary was read off a copied table; the numbers above it were
+right, the reporting was fixed and re-run, the rule was not touched.)
+- The base rate: VIX averaged 17.4 against 14.7 realised; the option SELLER was ahead in 79% of windows (buyer -2.6 vol points,
+  CI -3.4..-1.8, both halves negative). Same at 5 days (776 windows): -3.5 points, sellers ahead 79%.
+- On the windows where GARCH said options were cheap (forecast > VIX, 41%), the buyer still lost: -2.0 points, CI -3.4..-0.3,
+  halves -2.8/-1.3. FAIL. The unhedged straddle proxy was -10% of premium. The naive trailing-vol signal was worse (-3.7).
+- VIX itself is the best forecaster of realised vol (RMSE 6.05 vs GARCH 6.38, naive 6.78). It is biased high by ~2.6 points,
+  and that bias is the premium a seller collects. Buying it back systematically has no support here.
+- Exploratory (not judged): when GARCH was 2+ points BELOW VIX (21% of windows) the seller's margin was +4.3 points (CI +2.8..+5.8,
+  both halves), against +2.6 overall.
+
+**Pre-registered SECONDARY question for the premium arm (fixed now, before its first entry).** Does the iron condor short do
+better on entries where the GARCH(1,1) 21-day forecast (computed afterwards from daily closes up to the entry day, exactly as in
+garch_vrp_study.py) is at least 2 points below India VIX at entry? Judged only when the primary is evaluable, only if each group
+has >= 20 entries over >= 6 expiries, by the same block-bootstrap CI on the DIFFERENCE of means plus both halves. It can only
+ever modulate size inside a passing primary; it cannot rescue a failing one.
