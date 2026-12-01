@@ -18,7 +18,8 @@ import common as C
 from brokers.upstox_data import load_daily_ohlcv, get_ltp
 
 IST = timezone(timedelta(hours=5, minutes=30))
-STATE = Path("/opt/kronos_bot/data/picks/picks_state.json")
+import os
+STATE = Path(os.environ.get("PICK_STATE", "/opt/kronos_bot/data/picks/picks_state.json"))     # PICK_STATE overrides the path (tests use a throwaway file)
 COST = 0.0025          # CASH picks: delivery round trip (STT both ways, stamp duty, exchange / DP charges)
 COST_FUT = 0.001       # FUTURES picks (the game is about futures): round trip, the stock book's own assumption
 
@@ -84,7 +85,7 @@ def day_candles(key, d):
     return df[df["ts"].dt.date == d] if len(df) else df
 
 
-def add(owner, symbol, note, futures=False, month="next"):
+def add(owner, symbol, note, futures=False, month="next", entry_date=None):
     s = load(); uni = universe()
     if symbol not in uni: sys.exit(f"{symbol} is not in the NIFTY 100 universe file")
     contract = None
@@ -93,10 +94,10 @@ def add(owner, symbol, note, futures=False, month="next"):
         if contract is None: sys.exit(f"{symbol} has no stock future (not F&O eligible)")
     now = datetime.now(IST)
     pid = f"{owner}-{sum(1 for p in s['picks'] if p['owner'] == owner) + 1}"
-    s["picks"].append({"id": pid, "owner": owner, "symbol": symbol, "declared": now.strftime("%Y-%m-%d %H:%M IST"), "entry_on_or_after": entry_after(now).isoformat(), "note": note,
+    s["picks"].append({"id": pid, "owner": owner, "symbol": symbol, "declared": now.strftime("%Y-%m-%d %H:%M IST"), "entry_on_or_after": entry_date or entry_after(now).isoformat(), "note": note,
                        "instr": "FUT" if futures else "CASH", "contract": contract, "u_entry": None, "u_hwm": None, "u_last": None,
                        "status": "pending", "entry_date": None, "entry_price": None, "atr": None, "hwm": None, "last_close": None, "last_date": None, "exit_date": None, "exit_price": None, "exit_reason": None})
-    save(s); print(f"declared {pid}: {symbol}{' FUTURE ' + contract['symbol'] + ' (expiry ' + contract['expiry'] + ', lot ' + str(contract['lot']) + ')' if contract else ' (cash)'} at {now:%Y-%m-%d %H:%M} IST; entry = the 15:14 price on/after {entry_after(now)}")
+    save(s); print(f"declared {pid}: {symbol}{' FUTURE ' + contract['symbol'] + ' (expiry ' + contract['expiry'] + ', lot ' + str(contract['lot']) + ')' if contract else ' (cash)'} at {now:%Y-%m-%d %H:%M} IST; entry = the 15:14 price on/after {entry_date or entry_after(now)}")
 
 
 def update():
@@ -265,7 +266,7 @@ ap.add_argument("--exit", metavar="ID"); ap.add_argument("--reason", default="")
 ap.add_argument("--final", action="store_true"); ap.add_argument("--as-of", default="2026-12-31")
 ap.add_argument("--self-report", nargs=4, metavar=("OWNER", "SYMBOL", "ENTRY_PRICE", "LAST_PRICE")); ap.add_argument("--entry-date"); ap.add_argument("--last-date")
 a = ap.parse_args()
-if a.add: add(a.add[0].lower(), a.add[1].upper(), a.note, a.futures, a.month)
+if a.add: add(a.add[0].lower(), a.add[1].upper(), a.note, a.futures, a.month, a.entry_date)
 if a.self_report: self_report(a.self_report[0].lower(), a.self_report[1].upper(), a.self_report[2], a.self_report[3], a.entry_date, a.last_date, a.note)
 if a.commit: commit(a.commit[0].lower(), a.commit[1])
 if a.verify: verify(a.verify[0].lower(), a.verify[1], a.verify[2])
