@@ -9,7 +9,9 @@ ANY truthy value, so `ck('book grew', book, 110_000)` "passes" for every nonzero
 book. Here `eq` compares and `ok` takes a condition, and they are different names
 so the mistake cannot be made silently.
 """
+import glob
 import json
+import logging
 import os
 import sys
 import tempfile
@@ -75,6 +77,9 @@ def mk_cfg(**kw):
     ns.SHADOW_OVERNIGHT_ENABLED = False   # the overnight arm has its own section (and fake exchange)
     ns.SHADOW_PREMIUM_ENABLED = False     # the NIFTY premium arm has its own section (and fake exchange)
     ns.STOCKS_ENABLED = False             # the stock engine has its own section (and fake exchange)
+    ns.SHADOW_STALE_ENABLED = True        # pruned from the shipped config on 2026-12-02; the older tests still exercise the arm
+    ns.SHADOW_EARLY_ENTRY_ENABLED = True  # (same)
+    ns.CHALLENGER_ENABLED = False         # the challenger has its own section
     # the shipped sizing/caps changed on 2026-12-02 (Rs3.5L book, no caps, conviction sizing); the older tests exercise the
     # earlier regime, and the conviction section tests the shipped one
     ns.STARTING_CAPITAL = 50_000
@@ -1796,7 +1801,7 @@ rn.ff.premium['*'] = dict(lp=520.0, bid=519.0, ask=521.0)
 rn.go('15:00', 10)
 key = lambda r_: [(t['kind'], t['entry_premium'], t['exit_premium'], t['pnl_net']) for t in r_.trades()]
 eq('THE REAL TRADES ARE IDENTICAL with the shadow on or off', key(rs_), key(rn))
-eq('the shipped config enables it', bnf_config.SHADOW_STALE_ENABLED, True)
+eq('the shipped config has pruned it (2026-12-02: stale rule kept, letting stale trades run lost more)', bnf_config.SHADOW_STALE_ENABLED, False)
 ok('validate() rejects a shadow that would out-poll the real position',
    any('SHADOW_POLL_SECONDS' in x for x in validate_with(SHADOW_POLL_SECONDS=5)))
 
@@ -1970,7 +1975,7 @@ ok('...and the coil is still reported, marked as not gated', dn_.gates['coil'][0
 dg_ = S.evaluate_entry(bars_n, 8, entry_day(), st0, mk_cfg(LEVELS=('PDH', 'PDL')))
 eq('...whereas with it on (the live setting) the same bar is refused by the coil alone', dg_.blocked_by(), ['coil'])
 eq('the live config keeps the coil gate ON', bnf_config.COIL_GATE_ENABLED, True)
-eq('...and the early arm is enabled by default', bnf_config.SHADOW_EARLY_ENTRY_ENABLED, True)
+eq('...and the early arm is pruned in the shipped config (14 records, mean -Rs621)', bnf_config.SHADOW_EARLY_ENTRY_ENABLED, False)
 
 # a real run: the live strategy cannot enter at 09:55 (no coil history); the arm can
 re_ = Rig(flat_tape(55800), MAX_TRADES_PER_DAY=2)
@@ -2529,10 +2534,10 @@ ok('with a position open it wakes for the next 5-minute mark', w_ is not None an
 # config
 eq('the shipped config enables the arm: NIFTY, 15:20 entry, close at 15:20 on expiry, 65 a lot',
    (bnf_config.SHADOW_PREMIUM_ENABLED, bnf_config.PREM_INDEX_SYMBOL, bnf_config.PREM_ENTRY_TIME,
-    bnf_config.PREM_EXIT_TIME, bnf_config.PREM_LOT_SIZE), (True, 'NSE:NIFTY50-INDEX', '15:20', '15:20', 65))
+    bnf_config.PREM_EXIT_TIME, bnf_config.PREM_LOT_SIZE), (False, 'NSE:NIFTY50-INDEX', '15:20', '15:20', 65))
 ok('validate() rejects an exit outside the marking window',
-   any('PREM_EXIT_TIME' in x for x in validate_with(PREM_EXIT_TIME='15:28')))
-ok('validate() rejects a quote batch over the Fyers limit', any('PREM_QUOTE_BATCH' in x for x in validate_with(PREM_QUOTE_BATCH=60)))
+   any('PREM_EXIT_TIME' in x for x in validate_with(SHADOW_PREMIUM_ENABLED=True, PREM_EXIT_TIME='15:28')))
+ok('validate() rejects a quote batch over the Fyers limit', any('PREM_QUOTE_BATCH' in x for x in validate_with(SHADOW_PREMIUM_ENABLED=True, PREM_QUOTE_BATCH=60)))
 ok('...and accepts the shipped values', not any('PREM' in x for x in validate_with()))
 
 
@@ -2932,6 +2937,90 @@ brW2.budget._recent = []
 go_(fyW, engW, '10:36', 0)
 eq('...and the next step, inside the bar\'s 150 seconds, finishes them', sorted(engW.st['open']), ['AAA', 'BBB', 'CCC'])
 eq('...with the engine\'s request count taken from the budget', engW.calls, sum(v for k, v in brW2.budget.by_label.items() if k.startswith('stk_')))
+
+# --- 8m7. champion / challenger ---
+print('\n--- champion / challenger ---')
+cc_ = RN.challenger_cfg()
+eq('the challenger is the immediate old strategy: Rs50k book, risk sizing, 2 trades a day, 30-minute cooldown, drawdown throttle',
+   (cc_.STARTING_CAPITAL, cc_.SIZING_MODE, cc_.MAX_TRADES_PER_DAY, cc_.COOLDOWN_BARS_AFTER_LOSS, cc_.DD_THROTTLE_ENABLED, cc_.MAX_LOTS, cc_.RISK_PCT_OF_BOOK),
+   (50_000, 'risk', 2, 6, True, 4, 0.08))
+eq('...with no stock engine and no shadow arms of its own',
+   (cc_.STOCKS_ENABLED, cc_.SHADOW_STALE_ENABLED, cc_.SHADOW_PROFIT_WAIT_ENABLED, cc_.SHADOW_EARLY_ENTRY_ENABLED, cc_.SHADOW_OVERNIGHT_ENABLED,
+    cc_.SHADOW_PREMIUM_ENABLED), (False,) * 6)
+eq('the champion is the opposite on every one of those',
+   (bnf_config.STARTING_CAPITAL, bnf_config.SIZING_MODE, bnf_config.MAX_TRADES_PER_DAY >= 10 ** 6, bnf_config.COOLDOWN_BARS_AFTER_LOSS,
+    bnf_config.DD_THROTTLE_ENABLED, bnf_config.STOCKS_ENABLED), (350_000, 'conviction', True, 0, False, True))
+pinned = bnf_config.CHALLENGER_PIN
+ok('the pin covers the entry, exit and sizing parameters', all(k in pinned for k in (
+    'COIL_RATIO_MAX', 'LEVEL_PROX_PCT', 'HARD_STOP_PREMIUM_PCT', 'TARGET_PREMIUM_PCT', 'THESIS_CONFIRM_PCT', 'TRAIL_ATR_MULT',
+    'OI_GATE_BLOCKS', 'RISK_PCT_OF_BOOK', 'MAX_LOTS', 'ENTRY_START', 'FORCE_CLOSE')))
+ch_base = types.SimpleNamespace(**{k: getattr(bnf_config, k) for k in dir(bnf_config) if k.isupper()})
+ch_base.COIL_RATIO_MAX = 0.5                                   # the champion's rule moves later ...
+ch_base.CHALLENGER_PIN = dict(bnf_config.CHALLENGER_PIN)
+ch_base.CHALLENGER_OVERRIDES = dict(bnf_config.CHALLENGER_OVERRIDES)
+eq('...and the challenger does NOT follow it (it stays at the pinned 2026-12-01 value)', RN.challenger_cfg(ch_base).COIL_RATIO_MAX, 0.812)
+ok('the shipped config is coherent with the challenger on', bnf_config.validate() == [] and bnf_config.CHALLENGER_ENABLED is True)
+
+# two runners on one exchange: same data, same decisions, different sizing and caps
+rgC = Rig(flat_tape(55800), SIZING_MODE='conviction', STARTING_CAPITAL=350_000, MAX_TRADES_PER_DAY=10 ** 6, COOLDOWN_BARS_AFTER_LOSS=0,
+          DD_THROTTLE_ENABLED=False)
+chdir = tempfile.mkdtemp()
+chx = RN.Runner(rgC.broker, mk_cfg(**dict(RELAXED, **dict(bnf_config.CHALLENGER_OVERRIDES, CHALLENGER_ENABLED=False,
+                SHADOW_STALE_ENABLED=False, SHADOW_EARLY_ENTRY_ENABLED=False))), clock=lambda: rgC.now, sleep=lambda s: None,
+                history=rgC.hist, state_dir=chdir, is_holiday=rgC.holidays_fn, drive_recorders=False)
+for hh, ss in (('09:55', 10), ('10:35', 10)):
+    rgC.go(hh, ss)
+    chx.step()
+pcm, pch = rgC.r.state['position'], chx.state['position']
+ok('both enter the same setup on the same bar', pcm is not None and pch is not None and pcm['symbol'] == pch['symbol'] and pcm['entry_bar'] == pch['entry_bar'])
+ok('...the champion sized by conviction on Rs3.5L, the challenger by the 8%-of-book budget on Rs50k, capped at 4 lots',
+   pch['lots'] <= 4 and pcm['lots'] > pch['lots'] and 'conviction' in pcm['sizing'] and 'conviction' not in pch['sizing'], (pcm['lots'], pch['lots']))
+eq('...and they keep separate state and logs', (os.path.exists(os.path.join(chdir, 'state.json')), chdir != rgC.dir), (True, True))
+# an exit: both close on the same premium, each in its own log, books independent
+rgC.ff.premium['*'] = dict(lp=520.0, bid=519.0, ask=521.0)
+rgC.go('10:40', 5)
+chx.step()
+rgC.go('15:00', 10)
+chx.step()
+tc = rgC.trades()
+th_ = [json.loads(l) for f in glob.glob(os.path.join(chdir, 'logs', 'bnf_trades_*.jsonl')) for l in open(f)]
+ok('each side wrote its own trade, with the same premium return and different rupees',
+   len(tc) >= 1 and len(th_) >= 1 and tc[0]['pnl_pct'] == th_[0]['pnl_pct'] and tc[0]['lots'] > th_[0]['lots'], (tc[:1] and tc[0]['lots'], th_[:1] and th_[0]['lots']))
+ok('the challenger\'s trades never appear in the champion\'s log (and the reverse)', not any('challenger' in f for f in glob.glob(os.path.join(rgC.dir, 'logs', '*'))))
+# the challenger's caps and cooldown bite; the champion's do not
+rgK = Rig(flat_tape(55800), SIZING_MODE='conviction', STARTING_CAPITAL=350_000, MAX_TRADES_PER_DAY=10 ** 6, COOLDOWN_BARS_AFTER_LOSS=0,
+          DD_THROTTLE_ENABLED=False, THESIS_CONFIRM_BARS=2)
+chdir2 = tempfile.mkdtemp()
+chk = RN.Runner(rgK.broker, mk_cfg(**dict(RELAXED, **dict(bnf_config.CHALLENGER_OVERRIDES, CHALLENGER_ENABLED=False,
+                 SHADOW_STALE_ENABLED=False, SHADOW_EARLY_ENTRY_ENABLED=False), THESIS_CONFIRM_BARS=2)), clock=lambda: rgK.now,
+                sleep=lambda s: None, history=rgK.hist, state_dir=chdir2, is_holiday=rgK.holidays_fn, drive_recorders=False)
+for hh in ('09:55', '10:35', '10:40', '10:45', '10:50', '10:55', '11:00', '11:05', '11:10', '11:15', '11:20', '11:25', '11:30', '11:35', '11:40'):
+    rgK.go(hh, 10)
+    chk.step()
+ntr_c = len(rgK.trades())
+ntr_h = len([1 for f in glob.glob(os.path.join(chdir2, 'logs', 'bnf_trades_*.jsonl')) for _ in open(f)])
+ok('over a day of flat-tape stale exits the champion trades again and again; the challenger stops at its 2 a day (and cools down)', ntr_c > ntr_h and ntr_h <= 2, (ntr_c, ntr_h))
+# the recorders are driven by the champion only
+class _Rec:
+    needs_client = False
+    def __init__(self): self.n = 0
+    def trigger(self, now, spot=None): self.n += 1
+    def snapshot(self, now): return None
+    def status(self): return {}
+rec_ = _Rec()
+rgR = Rig(flat_tape(55800))
+rgR.r.chain = rec_
+rgR.go('10:00')
+n_champ = rec_.n
+rch = RN.Runner(rgR.broker, mk_cfg(**RELAXED), clock=lambda: rgR.now, sleep=lambda s: None, history=rgR.hist, state_dir=tempfile.mkdtemp(),
+                chain=rec_, drive_recorders=False)
+rch.step()
+eq('the challenger never triggers the shared option-chain recorder', (n_champ, rec_.n), (1, 1))
+# build_challenger wiring and isolation of failures
+bc = RN.build_challenger(rgR.broker, logging.getLogger('t'), state_dir=tempfile.mkdtemp())
+ok('build_challenger returns a Runner on the challenger config with its own logs',
+   bc.c.STARTING_CAPITAL == 50_000 and bc.drive_recorders is False and bc.stocks is None and bc.shadow is None
+   and os.path.isdir(os.path.join(bc.state_dir, 'logs')))
 
 # --- 8n. preflight ---
 rig = Rig(flat_tape(55800))

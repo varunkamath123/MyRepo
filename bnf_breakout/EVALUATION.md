@@ -403,3 +403,31 @@ have.
 **Request budget.** ~96 daily-candle requests (PDH/PDL, regime, range) + ~96 opening-range requests + per closed bar one batched quote
 (2 requests for 96 names) and an intraday history request for at most 15 names nearest a level + one batched mark per 30 s and one bar
 request per open position per bar. About 500-900 a day, against STOCKS_API_DAILY_MAX 1,800.
+
+## Amendment 2026-12-02 (c): champion / challenger, and the shadow arms pruned (owner's call)
+
+**Setup.** CHAMPION = the live config (Rs3.5L, conviction sizing, no trade/lot/cooldown caps, drawdown throttle off, NIFTY 100 stock
+engine). CHALLENGER = the immediate old strategy as of commit 7231b37 (2026-12-01): the same entry/exit logic with the Rs50,000 book,
+the 8%-of-book risk budget and 4-lot ceiling, the drawdown throttle, 2 trades a day, a 6-bar (30 min) cooldown after a loss, BANKNIFTY
+only, no shadow arms. It runs in the SAME process in parallel as a second Runner (`bnf_runner.build_challenger`) with its own state and
+logs in `<STATE_DIR>/challenger/`, sharing the broker, the API budget and rate window, the option chain and the PCR history, and never
+driving the recorders. Both see identical data, so a difference is the sizing/caps (and the stock engine), not the draw.
+`CHALLENGER_PIN` freezes every entry/exit/sizing parameter at its 2026-12-01 value; changing the pin is a decision to be logged here.
+A failure in the challenger is logged and swallowed; it cannot stop the champion. Forward only: the challenger starts 2026-12-02 with
+an empty log (its Rs50k book restarts at 50,000; the champion's earlier 28 trades are not part of the comparison).
+
+**Comparison and rule** (`research/champion_challenger.py <champion_logs> <challenger_logs>`). Daily return on each side's own
+start-of-day book. Descriptive until 40 sessions. At >= 40: the champion keeps its sizing only if the 95% CI (bootstrap over DAYS) of the
+mean daily difference (champion - challenger) is above 0 AND its max drawdown is within 40% of its book; if the CI is entirely below 0 or
+the drawdown limit is broken the champion adopts the challenger's sizing and caps; otherwise "no difference shown" and the simpler
+(challenger) sizing is kept. The stock engine is a separate sample judged at 60 closed trades (CI resampled by day), not part of this rule.
+
+**Shadow arms pruned** (evidence from the logs on 2026-12-02; arms have no say over the champion's trades):
+- early-entry (coil gate off): 14 closed records, total -Rs8,694, mean -Rs621, 5 wins. Against the gated strategy's +Rs535 over 28
+  trades this says the coil gate earns its place. DISCARDED.
+- stale-off (let stale trades run): 6 records, -Rs4,909 against the real stale exits' -Rs4,053 on the same trades (-Rs857). The stale
+  rule was not harmful. DISCARDED, rule unchanged.
+- NIFTY weekly selling (bnf_premium): the owner chose to stay with option buying; it never recorded a trade. OFF (code kept).
+- KEPT: profit-wait (13 records, -Rs9,058 vs the real -Rs11,219 on the same trades, +Rs2,161, driven by one trade; review at 20) and
+  the overnight carry arm (2 nights; a measurement of a different product, ~15 requests a day). Neither is folded into the challenger:
+  a challenger that is not exactly the old strategy would stop answering the question it exists for.

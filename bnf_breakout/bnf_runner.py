@@ -31,6 +31,7 @@ import logging.handlers     # at MODULE level: inside a function it rebinds `log
 import os
 import sys
 import time
+import types
 from datetime import date, datetime, timedelta
 
 import numpy as np
@@ -74,8 +75,9 @@ def _atomic_write(path: str, obj) -> None:
 class Runner:
     def __init__(self, broker, c=cfg, clock=None, sleep=time.sleep, history=None,
                  state_dir=None, log_dir=None, logger=None, is_holiday=None,
-                 reload_client=None, chain=None, pcr_hist=None, chain_log=None, shadow=None, shadow_pw=None, shadow_early=None, overnight=None, premium=None, stocks=None):
+                 reload_client=None, chain=None, pcr_hist=None, chain_log=None, shadow=None, shadow_pw=None, shadow_early=None, overnight=None, premium=None, stocks=None, drive_recorders=True):
         self.b, self.c, self.sleep = broker, c, sleep
+        self.drive_recorders = drive_recorders      # False for the challenger: only the champion triggers the shared recorders
         self.clock = clock or (lambda: datetime.now(IST))
         self.state_dir = state_dir or c.STATE_DIR
         self.log_dir = log_dir or os.path.join(self.state_dir, 'logs')
@@ -328,7 +330,7 @@ class Runner:
         # Recorders that do not use the Fyers client (NSE's public page) start here, whether or not a
         # client exists. Each starts a background fetch if this slot is unrecorded and returns at once,
         # so none can delay the loop below.
-        for rec in (self.chain, self.chain_log):
+        for rec in ((self.chain, self.chain_log) if self.drive_recorders else ()):
             if rec is not None and not getattr(rec, 'needs_client', False):
                 try:
                     rec.trigger(now, self._last_spot)
@@ -338,7 +340,7 @@ class Runner:
         if not self._ensure_client(now, day):
             return 120.0
 
-        if self.chain is not None and getattr(self.chain, 'needs_client', False):
+        if self.drive_recorders and self.chain is not None and getattr(self.chain, 'needs_client', False):
             try:
                 self.chain.trigger(now, self._last_spot)     # the Fyers chain: needs the client built just above
             except Exception:
@@ -619,6 +621,32 @@ class Runner:
             pass
 
 
+def challenger_cfg(base=cfg):
+    """The immediate old strategy as a config: the champion's module with every parameter in CHALLENGER_PIN frozen at its
+    2026-12-01 value and CHALLENGER_OVERRIDES applied (Rs50k book, risk sizing, 2 trades a day, cooldown, no extras)."""
+    ns = types.SimpleNamespace(**{k: getattr(base, k) for k in dir(base) if k.isupper()})
+    ns.validate = lambda: []
+    for k, v in base.CHALLENGER_PIN.items():
+        setattr(ns, k, v)
+    for k, v in base.CHALLENGER_OVERRIDES.items():
+        setattr(ns, k, v)
+    return ns
+
+
+class _Tag(logging.LoggerAdapter):
+    def process(self, msg, kwargs):
+        return f'[CHALLENGER] {msg}', kwargs
+
+
+def build_challenger(broker, log, chain=None, pcr_hist=None, reload_client=None, state_dir=None, base=cfg):
+    """A second Runner running the challenger config in its own state dir. Shares the broker (budget, rate window), the option
+    chain and the PCR history with the champion; never triggers the recorders; has no shadow arms and no stock engine."""
+    sd = state_dir or os.path.join(base.STATE_DIR, base.CHALLENGER_STATE_SUBDIR)
+    os.makedirs(os.path.join(sd, 'logs'), exist_ok=True)
+    return Runner(broker, challenger_cfg(base), state_dir=sd, logger=_Tag(log, {}), reload_client=reload_client, chain=chain,
+                  pcr_hist=pcr_hist, chain_log=None, drive_recorders=False)
+
+
 def _setup_logging(log_dir: str):
     os.makedirs(log_dir, exist_ok=True)
     lg = logging.getLogger('bnf')
@@ -686,6 +714,15 @@ def main(argv: list) -> int:
     runner = Runner(broker, logger=log, reload_client=bnf_broker.make_client,
                     chain=chain, pcr_hist=pcr_hist, chain_log=chain_log)
 
+    challenger = None
+    if cfg.CHALLENGER_ENABLED:
+        try:
+            challenger = build_challenger(broker, log, chain=chain, pcr_hist=pcr_hist, reload_client=bnf_broker.make_client)
+            log.info(f'[CHALLENGER] enabled: Rs{challenger.c.STARTING_CAPITAL:,} book, {challenger.c.SIZING_MODE} sizing, '
+                     f'{challenger.c.MAX_TRADES_PER_DAY} trades a day, state in {challenger.state_dir}')
+        except Exception:
+            log.exception('[CHALLENGER] could not start; the champion runs alone')
+
     checks = runner.preflight()
     for name, ok, detail in checks:
         (log.info if ok else log.error)(f"[PREFLIGHT] {'OK  ' if ok else 'FAIL'} {name}: {detail}")
@@ -700,6 +737,11 @@ def main(argv: list) -> int:
         except Exception:
             log.exception('[LOOP] unhandled error')
             secs = 30.0
+        if challenger is not None:
+            try:
+                secs = min(secs, challenger.step())
+            except Exception:
+                log.exception('[CHALLENGER] unhandled error (the champion is unaffected)')
         time.sleep(max(secs, 1.0))
 
 

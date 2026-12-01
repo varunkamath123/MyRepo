@@ -156,12 +156,12 @@ OI_PCR_Z_MIN = 0.0                # direction-signed PCR z must be >= this (CALL
 OI_WALL_CLEAR_PCT = 0.5           # the biggest wall toward the trade must be farther than this (% of spot)
 OI_WALL_LOOKAHEAD_PCT = 1.5       # walls are searched within this distance of spot
 OI_MAX_SNAPSHOT_AGE_MIN = 20      # a chain snapshot older than this is treated as missing
-SHADOW_STALE_ENABLED = True        # follow every trade the STALE rule closes as if it had stayed open (no orders,
+SHADOW_STALE_ENABLED = False       # follow every trade the STALE rule closes as if it had stayed open (no orders,
                                   # never touches the real position); the record is bnf_shadow_<date>.jsonl
 SHADOW_PROFIT_WAIT_ENABLED = True # a second shadow arm that follows EVERY entry: the stale / thesis-broken / trail rules
                                   # do not close it until it has been net profitable (replay: research/profit_wait_study.py)
 PROFIT_WAIT_MIN_NET_RS = 0.0      # 'profitable' = net P&L after round-trip costs above this, at a premium poll
-SHADOW_EARLY_ENTRY_ENABLED = True # a virtual copy of the strategy with the coil gate off (enters from 09:55, no compression needed)
+SHADOW_EARLY_ENTRY_ENABLED = False# a virtual copy of the strategy with the coil gate off (enters from 09:55, no compression needed)
 SHADOW_POLL_SECONDS = 60          # premium poll for a shadow (the real position polls every 20 s)
 
 # ── overnight carry shadow (2026-11-27, owner's request): is holding an option overnight worth anything? ──
@@ -185,7 +185,7 @@ VIX_SYMBOL = 'NSE:INDIAVIX-INDEX'
 # straddle / strangle / iron fly / iron condor (strikes sized from the ATM straddle) and marks every leg every
 # PREM_MARK_EVERY_MIN minutes to expiry, both sides, real bid/ask, exact costs. PRIMARY = iron condor SHORT held to
 # PREM_EXIT_TIME on expiry day. See bnf_premium.py and EVALUATION.md (amendment 2026-12-01).
-SHADOW_PREMIUM_ENABLED = True
+SHADOW_PREMIUM_ENABLED = False   # OFF 2026-12-02: the owner chose to stay with option BUYING (14-year proxy: capped condor ~0)
 PREM_INDEX_SYMBOL = 'NSE:NIFTY50-INDEX'
 PREM_LOT_SIZE = 65                # NIFTY lot since Jan 2026
 PREM_LOTS = 1
@@ -204,6 +204,69 @@ PREM_TP_FRAC = 0.5                # exploratory rule: take profit at +50% of the
 PREM_SL_FRAC = 1.0                # ... or stop at a loss equal to the credit (closing cost = 2 x credit)
 PREM_CHAIN_STRIKES = 25           # optionchain strikecount: +/- 25 strikes of 50 = +/- 1,250 points
 PREM_QUOTE_BATCH = 50             # Fyers quotes accepts up to 50 symbols per request
+
+# -- CHAMPION / CHALLENGER (2026-12-02, owner's call) ----------------------------------------------------------------
+# CHAMPION = this module's live config: Rs3.5L book, conviction sizing, no caps, the stock-option engine.
+# CHALLENGER = the immediate old strategy (as of commit 7231b37, 2026-12-01): the SAME entry and exit logic on the same market,
+# but Rs50,000 book, the 8%-of-book risk budget with a 4-lot ceiling and the drawdown throttle, 2 trades a day, a 30-minute
+# cooldown after a loss, BANKNIFTY only. It runs in the same process, in parallel, as a second Runner with its own state and
+# logs (<STATE_DIR>/challenger/), sharing the broker, the API budget, the option chain and the PCR history, and NONE of the
+# shadow arms. Both decide from identical data, so any difference in results is the sizing/caps (and the stock engine), not luck
+# of the draw. CHALLENGER_PIN freezes every entry/exit/sizing parameter at its 2026-12-01 value, so a later change to the champion's
+# rules does not silently change the challenger; to change the challenger on purpose, edit the pin and say why in EVALUATION.md.
+CHALLENGER_ENABLED = True
+CHALLENGER_STATE_SUBDIR = 'challenger'
+CHALLENGER_PIN = dict(
+    LEVELS=('PDH', 'PDL', 'ORH', 'ORL', 'DAYH', 'DAYL'),
+    LEVEL_PROX_PCT=0.15,
+    COIL_GATE_ENABLED=True,
+    COIL_BARS=6,
+    COIL_RATIO_MAX=0.812,
+    VOLUME_MODE='off',
+    VOL_REL_MIN=1.0,
+    VOL_REL_MAX_DRYUP=0.8,
+    VOL_BASELINE_SESSIONS=20,
+    REQUIRE_HOT_REGIME=True,
+    HOT_REGIME_WINDOW=60,
+    DIRECTION='toward',
+    OI_GATE_ENABLED=True,
+    OI_GATE_BLOCKS=True,
+    OI_USE_PCR=True,
+    OI_USE_WALLS=True,
+    OI_WALLS_BLOCKS=False,
+    OI_ON_MISSING='pass',
+    OI_PCR_Z_MIN=0.0,
+    OI_WALL_CLEAR_PCT=0.5,
+    OI_WALL_LOOKAHEAD_PCT=1.5,
+    OI_SKIP_ON_EXPIRY_DAY=True,
+    OI_PCR_HISTORY_SESSIONS=20,
+    OI_PCR_MIN_HISTORY=10,
+    OI_MAX_SNAPSHOT_AGE_MIN=20,
+    HARD_STOP_PREMIUM_PCT=0.25,
+    TARGET_PREMIUM_PCT=0.55,
+    THESIS_BREAK_BUFFER_PCT=0.05,
+    THESIS_CONFIRM_PCT=0.15,
+    THESIS_CONFIRM_BARS=6,
+    TRAIL_ARM_INDEX_PCT=0.3,
+    TRAIL_ATR_MULT=1.5,
+    ENTRY_START='09:55',
+    ENTRY_END='13:45',
+    FORCE_CLOSE='15:00',
+    MAX_CONCURRENT_POSITIONS=1,
+    MIN_DAYS_TO_EXPIRY=2,
+    COMPOUND_ENABLED=True,
+    COMPOUND_FLOOR_PCT=0.25,
+    RISK_PCT_OF_BOOK=0.08,
+    MAX_DEPLOY_PCT=0.5,
+    MAX_LOTS=4,
+    MIN_LOTS=1,
+    DD_THROTTLE_FULL=0.25,
+    DD_THROTTLE_MIN_MULT=0.25,
+)
+CHALLENGER_OVERRIDES = dict(
+    STARTING_CAPITAL=50_000, SIZING_MODE='risk', MAX_TRADES_PER_DAY=2, COOLDOWN_BARS_AFTER_LOSS=6, DD_THROTTLE_ENABLED=True,
+    STOCKS_ENABLED=False, SHADOW_STALE_ENABLED=False, SHADOW_PROFIT_WAIT_ENABLED=False, SHADOW_EARLY_ENTRY_ENABLED=False,
+    SHADOW_OVERNIGHT_ENABLED=False, SHADOW_PREMIUM_ENABLED=False, CHALLENGER_ENABLED=False)
 
 # -- NIFTY 100 stock-option engine (2026-12-02, owner's call: "open trades into NIFTY 100 option trading too") --
 # The SAME strategy (coil at a level, break toward it, same exits) on the monthly options of the NIFTY 100 stocks that have
