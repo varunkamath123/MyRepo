@@ -324,3 +324,23 @@ better on entries where the GARCH(1,1) 21-day forecast (computed afterwards from
 garch_vrp_study.py) is at least 2 points below India VIX at entry? Judged only when the primary is evaluable, only if each group
 has >= 20 entries over >= 6 expiries, by the same block-bootstrap CI on the DIFFERENCE of means plus both halves. It can only
 ever modulate size inside a passing primary; it cannot rescue a failing one.
+
+### Result 2026-12-01: 14-year review of the strategy's premises (research/long_history_review.py; Yahoo daily OHLC 2012-2026, India VIX)
+Data note: Fyers serves 5-minute history only back to ~Jan 2025 (older ranges: 'Invalid input'), so the live RULES (coil at a level,
+5-minute exits) can only be replayed on ~22 months. 14 years of DAILY bars can test the premises they stand on. Yahoo daily bars
+match our own 5-minute O/H/L exactly on 339 overlapping sessions (close differs by a median 0.04%: NSE's closing average).
+- **Hot-regime gate is real.** Next-session range after a hot session is +21% (1.75% vs 1.45%, CI of the difference +0.23..+0.37), +13% in
+  2012-19 and +30% in 2019-26, hot > cold in 15 of 15 years. The gate has a basis beyond the last two years.
+- **The buyer's vol tax is permanent.** Realised |move| / VIX-implied move = 0.82 (CI 0.80-0.84); every year 2012-2026 is below 1
+  (range 0.70-0.94; 2026 is the best at 0.94); after a hot session 0.86 (0.90 in 2019-26), after a cold one 0.79. 5-session realised vol
+  is below VIX by 1.4-5.2 points in every year and every VIX quartile; the buyer was ahead on only 19-23% of days. The gate narrows
+  the tax; it does not remove it.
+- **The seller's edge is in the UNCAPPED structures, and the cap removes most of it.** NIFTY 5-session structures at the straddle's
+  implied move, Black-Scholes at flat VIX (proxy credit 0.26% of spot vs 0.23% on the live arm's first real probe), 727 weekly entries,
+  net of 0.01% of spot per leg: naked straddle +0.128%/wk (CI +0.024..+0.229, both halves positive) but worst week -9.1%, worst 10
+  weeks -53% of spot vs +93% earned in total, drawdown -22% of spot; naked strangle +0.094%/wk, worst -8.3%; iron fly -0.006%; iron
+  condor with 200-point wings (the live arm's primary geometry) +0.004%/wk, CI -0.020..+0.026, 21% of weeks at max loss, i.e. about
+  zero; condor with 1.5% wings +0.036%/wk, CI -0.003..+0.074 (the best capped structure, both halves positive).
+- Consequence for the premium arm: the primary pre-registered pair is expected to be near zero on real quotes. This is a PRIOR from a
+  flat-vol proxy, not a result; the arm stays as pre-registered and the live data judges it. Open decision for the owner: add a wide-wing
+  condor (~400 points) to the arm BEFORE its first entry and make it the primary.
