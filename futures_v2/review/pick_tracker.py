@@ -168,6 +168,7 @@ def report():
         e0 = min(eds); rb = [(sym, pos) for sym, pos in st_["positions"].items() if pos["entry_date"] >= e0]
         if rb: print(f"\n  rule-based book entries on/after {e0}: {len(rb)} positions, " + ", ".join(f"{sym} ({pos['entry_date']})" for sym, pos in rb))
         else: print(f"\n  rule-based book: no entries on/after {e0} yet")
+    for c in s.get("sealed", []): print(f"  sealed pick: {c['owner']} committed {c['committed']} (hash {c['hash'][:12]}..., entry on/after {c['entry_on_or_after']}, revealed at the end)")
 
 
 def exit_pick(pid, reason):
@@ -238,17 +239,37 @@ def final(as_of):
     print("  Reminder: one pair of picks is a coin flip; read nothing into it beyond the numbers until there are ~30 each.")
 
 
+def commit(owner, h):
+    """Seal a private pick: store only the SHA-256 of 'SYMBOL|salt' with a timestamp, so the pick can be proven later without being revealed now."""
+    s = load(); s.setdefault("sealed", []); now = datetime.now(IST)
+    h = h.strip().lower()
+    if len(h) != 64 or any(ch not in "0123456789abcdef" for ch in h): sys.exit("the hash must be 64 hex characters (SHA-256)")
+    s["sealed"].append({"owner": owner, "hash": h, "committed": now.strftime("%Y-%m-%d %H:%M IST"), "entry_on_or_after": entry_after(now).isoformat()}); save(s)
+    print(f"sealed {owner}'s pick at {now:%Y-%m-%d %H:%M} IST (entry = the 15:14 price on/after {entry_after(now)}); hash {h[:12]}...")
+
+
+def verify(owner, symbol, salt):
+    import hashlib
+    s = load(); h = hashlib.sha256(f"{symbol.upper()}|{salt}".encode("utf-8")).hexdigest()
+    hit = [c for c in s.get("sealed", []) if c["owner"] == owner and c["hash"] == h]
+    if hit: print(f"VERIFIED: {owner}'s sealed commitment of {hit[0]['committed']} matches {symbol.upper()} (entry on/after {hit[0]['entry_on_or_after']}). Add the result with --self-report.")
+    else: print(f"NOT VERIFIED: no sealed commitment by {owner} matches {symbol.upper()}|<salt>")
+
+
 ap = argparse.ArgumentParser()
 ap.add_argument("--add", nargs=2, metavar=("OWNER", "SYMBOL")); ap.add_argument("--note", default="")
 ap.add_argument("--futures", action="store_true", help="the pick is the stock FUTURE (the game is about futures picks)"); ap.add_argument("--month", default="next", choices=["near", "next"])
 ap.add_argument("--update", action="store_true"); ap.add_argument("--report", action="store_true")
+ap.add_argument("--commit", nargs=2, metavar=("OWNER", "SHA256_HEX")); ap.add_argument("--verify", nargs=3, metavar=("OWNER", "SYMBOL", "SALT"))
 ap.add_argument("--exit", metavar="ID"); ap.add_argument("--reason", default="")
 ap.add_argument("--final", action="store_true"); ap.add_argument("--as-of", default="2026-12-31")
 ap.add_argument("--self-report", nargs=4, metavar=("OWNER", "SYMBOL", "ENTRY_PRICE", "LAST_PRICE")); ap.add_argument("--entry-date"); ap.add_argument("--last-date")
 a = ap.parse_args()
 if a.add: add(a.add[0].lower(), a.add[1].upper(), a.note, a.futures, a.month)
 if a.self_report: self_report(a.self_report[0].lower(), a.self_report[1].upper(), a.self_report[2], a.self_report[3], a.entry_date, a.last_date, a.note)
+if a.commit: commit(a.commit[0].lower(), a.commit[1])
+if a.verify: verify(a.verify[0].lower(), a.verify[1], a.verify[2])
 if a.update: update()
 if a.exit: exit_pick(a.exit, a.reason)
 if a.final: final(a.as_of)
-if a.report or not (a.add or a.update or a.exit or a.final or a.self_report): report()
+if a.report or not (a.add or a.update or a.exit or a.final or a.self_report or a.commit or a.verify): report()
