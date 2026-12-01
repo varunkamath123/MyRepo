@@ -72,6 +72,7 @@ def mk_cfg(**kw):
     ns.OI_WALLS_BLOCKS = True         # the shipped config records walls only; the older tests exercise them as a veto
     ns.OI_ON_MISSING = 'block'        # shipped is 'pass' since 2026-11-26; the older tests exercise the strict form
     ns.SHADOW_OVERNIGHT_ENABLED = False   # the overnight arm has its own section (and fake exchange)
+    ns.SHADOW_PREMIUM_ENABLED = False     # the NIFTY premium arm has its own section (and fake exchange)
     for k, v in kw.items():
         setattr(ns, k, v)
     return ns
@@ -2286,6 +2287,288 @@ eq('RUNNER: it entered a virtual straddle at 15:20', len(rOn.r.overnight.st['ope
 trk = lambda g: [(t['symbol'], t['kind'], t['pnl_net']) for t in g.trades()]
 eq('THE REAL TRADES ARE IDENTICAL with the overnight arm on or off', trk(rOn), trk(rOff))
 ok('RUNNER: the heartbeat reports the arm', json.load(open(os.path.join(rOn.dir, 'status.json')))['shadow_overnight']['open'] == 1)
+
+# --- 8m3. NIFTY weekly premium shadow ---
+print('\n--- NIFTY weekly premium shadow ---')
+import math as _m                 # noqa: E402
+import bnf_premium as PR          # noqa: E402
+
+cP = mk_cfg()
+cP30 = mk_cfg(PREM_LOT_SIZE=30)
+approx('leg_cost matches round_trip_cost for the same quantity', PR.leg_cost(101.0, 110.0, 30, cP),
+       S.round_trip_cost(101.0, 110.0, 1, cP), 1e-9)
+ok('the shipped STT on option sells is 0.15% (Budget 2026, from 2026-04-01)', bnf_config.STT_SELL_PCT == 0.0015)
+sp_ = PR.plan_strikes(25010.0, 240.0, cP)
+eq('strikes are sized from the ATM straddle: ATM 25000, K = 250 (240 rounded to 50), wings 200 beyond',
+   (sp_['atm'], sp_['K'], sp_['F'], sp_['strikes']['CEK'], sp_['strikes']['PEK'], sp_['strikes']['CEW'],
+    sp_['strikes']['PEW']), (25000, 250, 250, 25250, 24750, 25450, 24550))
+eq('...and never closer than one strike, however cheap the straddle', PR.plan_strikes(25000.0, 10.0, cP)['K'], 50)
+
+LG = lambda b, a: dict(bid=b, ask=a, ltp=(a + b) / 2)
+Lin = dict(CEK=LG(40.0, 41.0), PEK=LG(38.0, 39.0), CEW=LG(10.0, 11.0), PEW=LG(9.0, 10.0),
+           CE0=LG(120.0, 121.0), PE0=LG(118.0, 119.0), CEF=LG(40.0, 41.0), PEF=LG(38.0, 39.0))
+Lout = dict(CEK=LG(20.0, 21.0), PEK=LG(15.0, 16.0), CEW=LG(4.0, 5.0), PEW=LG(3.0, 4.0),
+            CE0=LG(90.0, 91.0), PE0=LG(80.0, 81.0), CEF=LG(20.0, 21.0), PEF=LG(15.0, 16.0))
+spec_ = dict(atm=25000, K=250, F=250, W=200)
+ic = PR.struct_pnl(Lin, Lout, 'iron_condor', 'short', 65, cP, spec_)
+# short legs: sold at bid 40+38, bought back at ask 21+16; wings: bought at ask 11+10, sold at bid 4+3
+approx('short condor gross = (40-21)+(38-16)+(4-11)+(3-10) = 27 a unit x 65', ic['gross'], 27 * 65, 0.05)
+approx('...credit at fills = 40+38-11-10 = 57 a unit', ic['credit_per_unit'], 57.0, 1e-6)
+approx('...max loss = (wing 200 - credit 57) x 65', ic['max_loss'], (200 - 57) * 65, 0.05)
+cost_ = (PR.leg_cost(21, 40, 65, cP) + PR.leg_cost(16, 38, 65, cP) + PR.leg_cost(11, 4, 65, cP)
+         + PR.leg_cost(10, 3, 65, cP))
+approx('...net = gross minus four legs of exact costs', ic['net'], 27 * 65 - cost_, 0.05)
+ok('...and the return on the capital at risk is reported', ic['ret_on_risk_pct'] is not None and ic['ret_on_risk_pct'] > 0)
+icl = PR.struct_pnl(Lin, Lout, 'iron_condor', 'long', 65, cP, spec_)
+approx('the long side is the mirror less both spreads: long + short gross = -(4 legs x 1 + 4 legs x 1) x 65',
+       icl['gross'] + ic['gross'], -8 * 65, 0.05)
+approx('...and its maximum loss is the debit paid (11+10+... = 41+39-10-9 = 61 a unit)', icl['max_loss'], 61 * 65, 0.05)
+eq('naked structures carry no maximum loss (margin is not modelled)',
+   PR.struct_pnl(Lin, Lout, 'straddle', 'short', 65, cP, spec_)['max_loss'], None)
+eq('a structure with a missing leg is not priced', PR.struct_pnl(Lin, dict(CEK=Lout['CEK']), 'iron_condor', 'short', 65, cP, spec_), None)
+eq('a quote with neither a price nor a two-sided book is not a leg', PR.leg(0, 0, 0), None)
+ev_ = PR.entry_value(Lin, 'iron_condor', 'short', cP)
+cv_ = PR.close_value(Lout, 'iron_condor', 'short', cP)
+approx('entry value + close value = the gross per unit', ev_[0] + cv_, 27.0, 1e-9)
+
+
+class FakePremFyers:
+    """NIFTY weekly chain + multi-symbol quotes, priced from one smooth curve of the current spot."""
+    EXP = [('27-10-2026', 'E1'), ('03-11-2026', 'E2'), ('10-11-2026', 'E3')]
+
+    def __init__(self):
+        self.spot, self.vix, self.tv = 25010.0, 14.0, 1.0
+        self.calls, self.chain_calls, self.fail = 0, 0, False
+        self.strikes_each_side = 30
+        self.ts_asked = []
+
+    def px(self, k, typ):
+        intr = max(self.spot - k, 0) if typ == 'CE' else max(k - self.spot, 0)
+        p = intr + self.tv * 120.0 * _m.exp(-abs(k - self.spot) / 250.0)
+        p = round(max(p, 0.1), 2)
+        return max(round(p - 0.5, 2), 0.05), round(p + 0.5, 2)
+
+    def sym(self, ts, k, typ):
+        return f'NSE:NIFTY{ts}X{k}{typ}'
+
+    def optionchain(self, req):
+        self.calls += 1
+        self.chain_calls += 1
+        if self.fail:
+            return dict(s='error', code=500, message='boom')
+        ts = req.get('timestamp') or 'E1'
+        self.ts_asked.append(req.get('timestamp'))
+        atm = int(round(self.spot / 50) * 50)
+        rows = [dict(symbol='NSE:NIFTY50-INDEX', option_type='', strike_price=-1, ltp=self.spot, bid=0, ask=0)]
+        for i in range(-self.strikes_each_side, self.strikes_each_side + 1):
+            k = atm + 50 * i
+            for typ in ('CE', 'PE'):
+                b, a = self.px(k, typ)
+                rows.append(dict(symbol=self.sym(ts, k, typ), option_type=typ, strike_price=k, ltp=(a + b) / 2,
+                                 bid=b, ask=a, oi=1000, volume=5000))
+        return dict(s='ok', data=dict(expiryData=[dict(date=d, expiry=e, expiry_flag='W') for d, e in self.EXP],
+                                      optionsChain=rows, callOi=1e6, putOi=9e5, indiavixData=dict(ltp=self.vix)))
+
+    def quotes(self, req):
+        self.calls += 1
+        if self.fail:
+            return dict(s='error', code=500, message='boom')
+        d = []
+        for s in req['symbols'].split(','):
+            if s == 'NSE:NIFTY50-INDEX':
+                d.append(dict(n=s, v=dict(lp=self.spot)))
+            elif s == 'NSE:INDIAVIX-INDEX':
+                d.append(dict(n=s, v=dict(lp=self.vix)))
+            elif s.startswith('NSE:NIFTY'):
+                k, typ = int(s.split('X')[1][:-2]), s[-2:]
+                b, a = self.px(k, typ)
+                d.append(dict(n=s, v=dict(lp=(a + b) / 2, bid=b, ask=a)))
+        return dict(s='ok', d=d)
+
+
+def prem_rig(**kw):
+    fy = FakePremFyers()
+    d_ = tempfile.mkdtemp()
+    bud = BR.ApiBudget(d_, 10 ** 5, 0.0, DAY, sleep=lambda s: None)
+    brk_ = BR.Broker(fy, bud, None)
+    c_ = mk_cfg(SHADOW_PREMIUM_ENABLED=True, **kw)
+    out = []
+    arm_ = PR.PremiumShadow(brk_, c_, d_, d_, append=lambda n, r: out.append((n, r)))
+    return fy, brk_, arm_, out, d_, c_
+
+
+def pkind(out, k):
+    return [r for _, r in out if r.get('kind') == k]
+
+
+fyP, brP, armP, outP, dirP, cfP = prem_rig()
+armP.step(at('15:19', 50))
+eq('nothing happens before the entry time (no request either)', (fyP.calls, armP.st['open']), (0, []))
+armP.step(at('15:20', 5))
+eq('at 15:20 a virtual position is opened', len(armP.st['open']), 1)
+pP = armP.st['open'][0]
+eq('...on the nearest weekly expiry (Thursday -> Tuesday 27 Oct, 5 days)', (pP['expiry'], pP['dte'], pP['weekday']),
+   ('2026-10-27', 5, 'Thu'))
+eq('...from ONE chain request', fyP.chain_calls, 1)
+eq('...with all eight legs and their exchange symbols', sorted(pP['symbols']),
+   ['CE0', 'CEF', 'CEK', 'CEW', 'PE0', 'PEF', 'PEK', 'PEW'])
+ent = pkind(outP, 'premium_entry')
+ok('...and an entry record with the credit of every structure, the implied move and the VIX',
+   len(ent) == 1 and set(ent[0]['credits']) == set(PR.STRUCTS) and ent[0]['credits']['iron_condor']['fill'] > 0
+   and ent[0]['vix'] == 14.0 and ent[0]['implied_move_pct'] > 0)
+eq('...one lot is 65 units', pP['qty'], 65)
+armP.step(at('15:21', 5))
+eq('it does not enter twice in a day', (len(armP.st['open']), fyP.chain_calls), (1, 1))
+armP.step(at('15:25', 5))
+paths = [r for n, r in outP if n.startswith('bnf_premium_path_')]
+eq('every 5 minutes it marks every open leg in ONE quote request, and logs the quotes', (len(paths), len(paths[0]['q'])),
+   (1, len(set(pP['symbols'].values()))))
+armP.step(at('15:26', 5))
+eq('...once per slot', len([r for n, r in outP if n.startswith('bnf_premium_path_')]), 1)
+armR = PR.PremiumShadow(brP, cfP, dirP, dirP, append=lambda n, r: outP.append((n, r)))
+eq('the position survives a restart', len(armR.st['open']), 1)
+
+# the market goes quiet: time value decays, the index does not move -> the seller earns
+fyP.tv = 0.4
+for d_ in ('2026-10-23', '2026-10-26'):
+    for hhmm in ('09:15', '09:20', '12:00', '15:20'):
+        armR.step(at(hhmm, 5, d_))
+pR = armR.st['open']
+eq('positions are entered every session (Fri and Mon too) and held together',
+   [(p['entry_day'], p['expiry']) for p in pR],
+   [('2026-10-22', '2026-10-27'), ('2026-10-23', '2026-10-27'), ('2026-10-26', '2026-10-27')])
+ok('the first session\'s 09:20 mark is kept for the overnight-only exit', pR[0]['next_0920'] is not None
+   and pR[0]['next_0920']['day'] == '2026-10-23' and pR[0]['next_0920']['slot'] == '09:20')
+ok('09:15 is outside the marking window (the open is not marked)',
+   not any(r.get('slot') == '09:15' for n, r in outP if n.startswith('bnf_premium_path_')))
+ok('the condor reached +50% of its credit and the take-profit rule recorded where',
+   pR[0]['tp_sl'].get('iron_condor', {}).get('why') == 'take_profit')
+fyP.tv = 0.1
+armR.step(at('09:20', 5, '2026-10-27'))
+armR.step(at('15:20', 5, '2026-10-27'))
+res = pkind(outP, 'premium_result')
+eq('on expiry day at 15:20 every position into that expiry is closed and recorded', len(res), 3)
+r0 = res[0]
+eq('...the first is the Thursday entry, closed at expiry', (r0['entry_day'], r0['how'], r0['exit_day']),
+   ('2026-10-22', 'expiry', '2026-10-27'))
+ok('...its primary result (condor short at expiry) is a profit in a quiet week',
+   r0['primary']['result'] is not None and r0['primary']['result']['net'] > 0)
+ok('...every structure on both sides at expiry, the overnight-only exit and the rule exit are present',
+   all(f'{s}_{side}' in r0['exits']['expiry'] for s in PR.STRUCTS for side in ('short', 'long'))
+   and 'iron_condor_short' in r0['exits']['next_0920'] and r0['exits']['tp_sl_short']['iron_condor']['why'] == 'take_profit')
+ok('...the long side lost what the short side made, plus the spreads', r0['exits']['expiry']['iron_condor_long']['net'] < 0)
+eq('...the index stayed inside the short strikes', r0['inside_shorts'], True)
+newP = armR.st['open']
+eq('the expiry-day entry goes into NEXT week (7 days), asked for by its expiry timestamp',
+   ([(p['entry_day'], p['expiry'], p['dte']) for p in newP], fyP.ts_asked[-1]), ([('2026-10-27', '2026-11-03', 7)], 'E2'))
+
+# a crash week: the index runs through the short call, the condor loses no more than its maximum
+fyC, brC, armC, outC, dirC, cfC = prem_rig()
+armC.step(at('15:20', 5))
+fyC.spot = 25010.0 * 1.04
+fyC.tv = 0.3
+armC.step(at('09:20', 5, '2026-10-23'))
+cpos = armC.st['open'][0]
+eq('a 4% gap through the strikes triggers the stop rule', cpos['tp_sl']['iron_condor']['why'], 'stop')
+for d_ in ('2026-10-26', '2026-10-27'):
+    armC.step(at('15:20', 5, d_))
+rc_ = [r for r in pkind(outC, 'premium_result') if r['entry_day'] == '2026-10-22'][0]
+pr_ = rc_['primary']['result']
+ok('...the condor short loses, but no more than its maximum loss plus costs',
+   pr_['net'] < 0 and -pr_['net'] <= pr_['max_loss'] + pr_['cost'] + 0.01, pr_)
+ok('...while the naked strangle loses more than the condor', rc_['exits']['expiry']['strangle_short']['net'] < pr_['net'])
+eq('...and the index finished outside the short strikes', rc_['inside_shorts'], False)
+
+# missed expiry (service down on the day) -> closed on what it has, no primary
+fyX, brX, armX, outX, dirX, cfX = prem_rig()
+armX.step(at('15:20', 5))
+armX.step(at('09:20', 5, '2026-10-23'))
+armX.step(at('09:20', 5, '2026-10-28'))
+rx = [r for r in pkind(outX, 'premium_result') if r['entry_day'] == DAY][0]
+eq('an expiry the service never saw is closed as missed, with no primary result',
+   (rx['how'], rx['primary']['result']), ('missed_expiry', None))
+
+# failures, budget, windows
+fyF2, brF2, armF2, outF2, dirF2, cfF2 = prem_rig()
+fyF2.fail = True
+armF2.step(at('15:20', 5))
+eq('a failing API opens nothing and does not raise', armF2.st['open'], [])
+fyF2.fail = False
+armF2.step(at('15:21', 5))
+eq('...and the next pass inside the window enters', len(armF2.st['open']), 1)
+fyB2, brB2, armB2, outB2, dirB2, cfB2 = prem_rig()
+brB2.budget.calls = 10 ** 9
+armB2.step(at('15:20', 5))
+eq('with the API budget spent the arm makes no request and does not enter', (fyB2.calls, armB2.st['open']), (0, []))
+fyL, brL, armL, outL, dirL, cfL = prem_rig()
+armL.step(at('15:24', 0))
+eq('woken after the entry window it records the day as not entered, and asks nothing',
+   (len(pkind(outL, 'premium_no_entry')), fyL.calls, armL.st['last_entry_day']), (1, 0, DAY))
+fyN, brN, armN, outN, dirN, cfN = prem_rig()
+fyN.strikes_each_side = 3
+armN.step(at('15:20', 5))
+ne = pkind(outN, 'premium_no_entry')
+ok('a chain too narrow for the wings is a recorded no-entry, not a guess',
+   len(ne) == 1 and 'not in the chain' in ne[0]['reason'] and armN.st['open'] == [])
+fyH2, brH2, armH2, outH2, dirH2, cfH2 = prem_rig()
+ok('with nothing open and no entry near, the arm lets the runner sleep', armH2.wake_secs(at('11:00', 0)) is None)
+ok('four minutes before entry it asks to be woken just after 15:20', 240 <= armH2.wake_secs(at('15:16', 0)) <= 245)
+armH2.step(at('15:20', 5))
+w_ = armH2.wake_secs(at('09:22', 30, '2026-10-23'))
+ok('with a position open it wakes for the next 5-minute mark', w_ is not None and w_ <= 160, w_)
+
+# config
+eq('the shipped config enables the arm: NIFTY, 15:20 entry, close at 15:20 on expiry, 65 a lot',
+   (bnf_config.SHADOW_PREMIUM_ENABLED, bnf_config.PREM_INDEX_SYMBOL, bnf_config.PREM_ENTRY_TIME,
+    bnf_config.PREM_EXIT_TIME, bnf_config.PREM_LOT_SIZE), (True, 'NSE:NIFTY50-INDEX', '15:20', '15:20', 65))
+ok('validate() rejects an exit outside the marking window',
+   any('PREM_EXIT_TIME' in x for x in validate_with(PREM_EXIT_TIME='15:28')))
+ok('validate() rejects a quote batch over the Fyers limit', any('PREM_QUOTE_BATCH' in x for x in validate_with(PREM_QUOTE_BATCH=60)))
+ok('...and accepts the shipped values', not any('PREM' in x for x in validate_with()))
+
+
+class FakePremRunnerFyers(FakeFyers):
+    """The runner's fake exchange, plus the NIFTY chain and multi-symbol NIFTY quotes."""
+    def __init__(self):
+        super().__init__()
+        self.pf = FakePremFyers()
+
+    def optionchain(self, req):
+        return self.pf.optionchain(req)
+
+    def quotes(self, req):
+        if 'NIFTY50' in req['symbols'] or 'NSE:NIFTYE' in req['symbols']:
+            return self.pf.quotes(req)
+        return super().quotes(req)
+
+
+def prem_runner_rig(on):
+    rg = Rig(flat_tape(55800), MAX_TRADES_PER_DAY=1, SHADOW_PREMIUM_ENABLED=on)
+    rg.ff = FakePremRunnerFyers()
+    rg.ff.today_str = DAY
+    rg.ff.premium['*'] = 400.0
+    rg.build()
+    return rg
+
+
+pOn, pOff = prem_runner_rig(True), prem_runner_rig(False)
+for r_ in (pOn, pOff):
+    r_.go('09:55')
+    r_.go('10:35')
+    r_.ff.premium['*'] = dict(lp=520.0, bid=519.0, ask=521.0)
+    r_.go('10:40', 5)
+    r_.go('15:00', 10)
+    r_.go('15:20', 8)
+    r_.go('15:25', 8)
+eq('RUNNER: the premium arm only exists when enabled', (pOn.r.premium is not None, pOff.r.premium), (True, None))
+eq('RUNNER: it opened a virtual NIFTY position at 15:20', len(pOn.r.premium.st['open']), 1)
+eq('THE REAL TRADES ARE IDENTICAL with the premium arm on or off', trk(pOn), trk(pOff))
+ok('RUNNER: the heartbeat reports the arm', json.load(open(os.path.join(pOn.dir, 'status.json')))['shadow_premium']['open'] == 1)
+pX = prem_runner_rig(True)
+pX.r.premium.step = lambda now: (_ for _ in ()).throw(RuntimeError('boom'))
+pX.go('09:55')
+pX.go('10:35')
+ok('a failure inside the premium arm does not stop a real entry', pX.r.state['position'] is not None)
 
 # --- 8n. preflight ---
 rig = Rig(flat_tape(55800))

@@ -297,10 +297,22 @@ class Broker:
                     bid=float(bid) if bid not in (None, 0, '0') else None,
                     ask=float(ask) if ask not in (None, 0, '0') else None), 'ok'
 
-    def quotes_multi(self, symbols: list, essential: bool = False):
+    def option_chain_for(self, symbol: str, timestamp: str = '', strikecount: int = 15, label: str = 'chain'):
+        """Fyers option chain for ANY underlying (the premium arm reads NIFTY). Non-essential.
+        Returns (data dict | None, status)."""
+        resp, st = self._call(label, lambda: self.f.optionchain(dict(
+            symbol=symbol, strikecount=int(strikecount), timestamp=str(timestamp or ''))))
+        if resp is None or st != 'ok':
+            return None, st
+        data = resp.get('data')
+        if not isinstance(data, dict) or not data.get('optionsChain'):
+            return None, 'empty chain'
+        return data, 'ok'
+
+    def quotes_multi(self, symbols: list, essential: bool = False, label: str = 'ovn_quote'):
         """Several symbols in ONE request (the overnight arm's sample: index, VIX, four options).
         Returns ({symbol: raw 'v' dict}, status). Symbols the exchange did not answer are simply absent."""
-        resp, st = self._call('ovn_quote', lambda: self.f.quotes(dict(symbols=','.join(symbols))), essential)
+        resp, st = self._call(label, lambda: self.f.quotes(dict(symbols=','.join(symbols))), essential)
         if resp is None or st != 'ok':
             return None, st
         out = {}

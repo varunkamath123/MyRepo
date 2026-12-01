@@ -40,6 +40,7 @@ import bnf_chain
 import bnf_config as cfg
 import bnf_data
 import bnf_overnight
+import bnf_premium
 import bnf_shadow
 import bnf_strategy as S
 
@@ -72,7 +73,7 @@ def _atomic_write(path: str, obj) -> None:
 class Runner:
     def __init__(self, broker, c=cfg, clock=None, sleep=time.sleep, history=None,
                  state_dir=None, log_dir=None, logger=None, is_holiday=None,
-                 reload_client=None, chain=None, pcr_hist=None, chain_log=None, shadow=None, shadow_pw=None, shadow_early=None, overnight=None):
+                 reload_client=None, chain=None, pcr_hist=None, chain_log=None, shadow=None, shadow_pw=None, shadow_early=None, overnight=None, premium=None):
         self.b, self.c, self.sleep = broker, c, sleep
         self.clock = clock or (lambda: datetime.now(IST))
         self.state_dir = state_dir or c.STATE_DIR
@@ -105,6 +106,10 @@ class Runner:
             bnf_overnight.OvernightShadow(broker, c, self.state_dir, self.log_dir, append=self._append,
                                           day_fn=lambda: self.day, logger=self.log)
             if getattr(c, 'SHADOW_OVERNIGHT_ENABLED', False) and broker is not None else None)
+        self.premium = premium if premium is not None else (
+            bnf_premium.PremiumShadow(broker, c, self.state_dir, self.log_dir, append=self._append,
+                                      logger=self.log)
+            if getattr(c, 'SHADOW_PREMIUM_ENABLED', False) and broker is not None else None)
         self.ctx = None
         self.day = None
         self.state = None
@@ -292,10 +297,11 @@ class Runner:
             secs = self._step(now)
             if any(a is not None and a.active() for a in (self.shadow, self.shadow_pw, self.shadow_early)):
                 secs = min(secs, float(self.c.SHADOW_POLL_SECONDS))      # wake in time to poll a shadow
-            if self.overnight is not None:
-                hint = self.overnight.wake_secs(now)                    # wake in time for a due overnight sample
-                if hint is not None:
-                    secs = min(secs, hint)
+            for arm in (self.overnight, self.premium):
+                if arm is not None:
+                    hint = arm.wake_secs(now)                           # wake in time for a due sample / mark
+                    if hint is not None:
+                        secs = min(secs, hint)
             return secs
         finally:
             self._status(now, self._last_note)
@@ -343,6 +349,11 @@ class Runner:
                 self.overnight.step(now)
             except Exception as e:
                 self.log.warning(f'[OVN] step failed: {e}')
+        if self.premium is not None:
+            try:
+                self.premium.step(now)
+            except Exception as e:
+                self.log.warning(f'[PREM] step failed: {e}')
         return secs
 
     def _ensure_client(self, now: datetime, day: str) -> bool:
@@ -581,6 +592,7 @@ class Runner:
                 shadow_pw=(self.shadow_pw.status() if self.shadow_pw is not None else None),
                 shadow_early=(self.shadow_early.status() if self.shadow_early is not None else None),
                 shadow_overnight=(self.overnight.status() if self.overnight is not None else None),
+                shadow_premium=(self.premium.status() if self.premium is not None else None),
                 api_by_label=getattr(bb, 'by_label', None)))
         except Exception:
             pass
