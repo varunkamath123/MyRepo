@@ -53,6 +53,9 @@ Rules (research/stk_triggers.py, stk_expectancy.py; same definitions)
           after it stays <= 80% of equity (MARGIN_MAX_FRAC); a stale rotation also frees margin. Nothing is force-closed: a day with equity below margin is flagged as a margin SHORTFALL
           (a real broker would square off) and counted. Why: futures_v2 H35 -- the three live capital positions needed Rs457k of margin (131% of Rs3.5L) and 12-month replays of a
           Rs3.5L account had a 10th-percentile result of about -60% even with a margin test. Positions already holding a slot are grandfathered.
+  BROKER MARGIN CALL (since Dec 2 2026, BROKER_SQUAREOFF): when the capital account's equity falls below the margin required (marks at the 15:25 run), the account is squared off, largest
+          margin first, until margin used <= 90% of equity. Booked in the capital ledger only; the position stays open in the signal ledger (the unrotated control). Daily-run granularity,
+          no square-off fee or slippage modelled. Set BROKER_SQUAREOFF = False to go back to flagging the shortfall only.
   CASH BOOK (unleveraged): CASH_SLOTS (5) positions of CASH_WEIGHT (20%) of current equity in the CASH stock (shares, not lots), delivery costs CASH_COST_PCT (0.25% round trip),
           same signal, same stop / trail exits, stale rotation applies, no regime filter, strongest volume first. This is the form the 14-year 5 x 20% portfolio test (CAGR 19.2%, maxDD
           -33%, flattered by survivorship) actually simulated and the one a Rs3.5L account can carry without margin; --seed-cash backfills it once from the open positions.
@@ -126,6 +129,8 @@ STALE_PEAK_ATR          = 1.5         # stale = peak gain since entry still belo
 CAPITAL_ACCOUNT         = 350_000     # the capital ledger run as a REAL account: equity = this + its realised + open P&L (Nov 30 2026)
 MARGIN_RATE             = 0.18        # SPAN + exposure as a share of futures notional (Upstox calculator, Nov 30: 17.3-22.5%; futures_v2/review/margin_check.py)
 MARGIN_MAX_FRAC         = 0.80        # a new capital-ledger position only if total margin after it <= 80% of the account's equity
+BROKER_SQUAREOFF        = True        # behave like a real broker (Dec 2 2026): equity below the margin required = margin call, positions are squared off until margin <= SQUAREOFF_TARGET x equity. Revert: False
+SQUAREOFF_TARGET        = 0.90        # largest-margin position first (fewest closures); the position stays open in the signal ledger, like a rotation
 CASH_CAPITAL            = 350_000     # the unleveraged cash-equity ledger (what the 14-year 5 x 20% portfolio test actually modelled)
 CASH_SLOTS              = 5
 CASH_WEIGHT             = 0.20        # of current equity per position
@@ -302,7 +307,7 @@ def _stale_victim(positions: dict, data: dict, today: str, ledger: str) -> Optio
 
 
 def _rotate_out(st: dict, sym: str, ledger: str, px: float, today: str, nifty_now: Optional[float], replaced_by: str,
-                write_logs: bool, events: list) -> None:
+                write_logs: bool, events: list, event: str = "ROTATE_OUT") -> None:
     """Close the position in ONE ledger ('capital' or 'risk') at today's price to free its slot for `replaced_by`.  The position stays open in the signal ledger
     (the unrotated control) and keeps running under the trail; the ledger's P&L is booked here, so its later exit must not book it again (slot / risk_lots are cleared)."""
     p = st["positions"][sym]; pos = StockPos(**p)
@@ -318,7 +323,10 @@ def _rotate_out(st: dict, sym: str, ledger: str, px: float, today: str, nifty_no
     s_["n"] += 1; s_["wins"] += 1 if net > 0 else 0
     s_["pnl_inr"] += net * mult; s_["cost_inr"] += cost * mult; s_["sum_ret_pct"] += ret_pct
     s_["sum_hedged_pct"] += hedged if hedged is not None else 0.0
-    s_["rotated"] = s_.get("rotated", 0) + 1
+    if event == "ROTATE_OUT":
+        s_["rotated"] = s_.get("rotated", 0) + 1
+    else:
+        s_["squared_off"] = s_.get("squared_off", 0) + 1
     if ledger == "capital":
         p["slot"] = False; p["capital_rotated_date"] = today
     elif ledger == "cash":
@@ -326,14 +334,14 @@ def _rotate_out(st: dict, sym: str, ledger: str, px: float, today: str, nifty_no
     else:
         p["risk_lots"] = 0; p["risk_rotated_date"] = today
     held = int(max(0, (pd.Timestamp(today) - pd.Timestamp(pos.entry_date)).days))
-    rec = {"event": "ROTATE_OUT", "book": ledger, "symbol": sym, "direction": "LONG", "entry_date": pos.entry_date, "entry_price": pos.entry_price,
+    rec = {"event": event, "book": ledger, "symbol": sym, "direction": "LONG", "entry_date": pos.entry_date, "entry_price": pos.entry_price,
            "rotate_date": today, "rotate_price": px, "replaced_by": replaced_by, "calendar_days_held": held, "ret_pct": ret_pct, "pnl_inr": net,
            "pnl_ledger_inr": net * mult, "lots": mult, "qty": qty, "hedged_ret_pct": hedged, "peak_ret_pct": ((p.get("hwm") or pos.entry_price) / pos.entry_price - 1) * 100,
            "still_open_in_signal_ledger": True}
     events.append(rec)
     if write_logs:
         _append(TRADES_LOG, rec)
-    log.info("[%s] ROTATE OUT of the %s ledger @ %.2f (%+.2f%%, stale after %d calendar days) to make room for %s; stays in the signal ledger", sym, ledger, px, ret_pct, held, replaced_by)
+    log.info("[%s] %s of the %s ledger @ %.2f (%+.2f%%, %d calendar days) -- %s; stays in the signal ledger", sym, "ROTATE OUT" if event == "ROTATE_OUT" else "MARGIN SQUARE-OFF", ledger, px, ret_pct, held, replaced_by)
 
 
 def _mark(data: dict, sym: str, p: dict) -> float:
@@ -496,6 +504,22 @@ def run_day(st: dict, universe: list[dict], data: dict, today: str, vol_adj: flo
                      f"{hedged:+.2f}%" if hedged is not None else "n/a", pos.slot, pos.entry_date)
             del book[sym]
             exited[side].add(sym)
+
+    # MARGIN CALL (behave like a real broker): the Rs3.5L capital account is marked at today's prices; equity below the margin required = square off,
+    # largest margin first, until margin used <= SQUAREOFF_TARGET x equity.  The position leaves the CAPITAL ledger only (it stays in the signal ledger).
+    if BROKER_SQUAREOFF:
+        ceq, cmg = _capital_account(st, data)
+        if ceq < cmg:
+            cs = st["stats"]["capital"]
+            if cs.get("last_call_date") != today:
+                cs["margin_calls"] = cs.get("margin_calls", 0) + 1; cs["last_call_date"] = today
+            log.warning("MARGIN CALL: capital account equity Rs%.0f < margin required Rs%.0f -- squaring off", ceq, cmg)
+            order = sorted(((MARGIN_RATE * data[s]["px"] * p["lot"], s) for s, p in st["positions"].items() if p.get("slot") and s in data), reverse=True)
+            for _, s_sym in order:
+                if cmg <= SQUAREOFF_TARGET * ceq:
+                    break
+                _rotate_out(st, s_sym, "capital", data[s_sym]["px"], today, nifty_now, "MARGIN CALL", write_logs, events, event="MARGIN_SQUAREOFF")
+                ceq, cmg = _capital_account(st, data)
 
     # PASS 2: entries
     cands = {1: [], -1: []}
@@ -753,7 +777,8 @@ def print_status(st: dict):
         elif s["n"]:
             print(f"  {name}: {s['n']} closed, win {s['wins']/s['n']*100:.0f}%, net INR {s['pnl_inr']:+,.0f} "
                   f"(avg {s['pnl_inr']/s['n']:+,.0f}/trade); {s['sum_ret_pct']/s['n']:+.2f}%/trade, "
-                  f"beta-hedged {s['sum_hedged_pct']/s['n']:+.2f}%/trade" + (f"; {s['rotated']} closed by stale rotation" if s.get("rotated") else ""))
+                  f"beta-hedged {s['sum_hedged_pct']/s['n']:+.2f}%/trade" + (f"; {s['rotated']} closed by stale rotation" if s.get("rotated") else "")
+                  + (f"; {s['squared_off']} squared off by margin calls ({s.get('margin_calls', 0)} call days)" if s.get("squared_off") else ""))
         else:
             print(f"  {name}: no closed trades yet")
     a = st.get("account")

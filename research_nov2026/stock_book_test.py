@@ -331,6 +331,7 @@ print("MG: the capital ledger as a real account (equity, margin used, margin tes
 def mk2(sym, entry, ep, slot=False, cash_shares=0, risk_lots=0, hwm=None):
     return sb.asdict(sb.StockPos(sym, entry, ep, 2.0, 100, slot, 1.7, risk_lots=risk_lots, hwm=(ep if hwm is None else hwm), cash_shares=cash_shares))
 _cap0 = sb.CAPITAL_ACCOUNT
+_bsq0 = sb.BROKER_SQUAREOFF; sb.BROKER_SQUAREOFF = False       # the MG tests look at the shortfall FLAG; the square-off has its own tests (BR) below
 sb.CAPITAL_ACCOUNT = 4_000.0                        # per-position margin = 18% x Rs10,200 = Rs1,836; the 80% entry limit = Rs3,200
 D2s = {"DDD": {"df": DF, "px": 102.0, "vol": 3000.0}, "EEE": {"df": DF, "px": 102.0, "vol": 2000.0}}
 st = fresh(); sb.run_day(st, UNI, D2s, TODAY, vol_adj=1.0, regime=ABOVE)
@@ -366,6 +367,35 @@ st = fresh(); st["positions"]["AAA"] = mk2("AAA", OLD, 100.0, slot=True); st["po
 sb.run_day(st, UNI, {"AAA": {"df": DF, "px": 101.0, "vol": 1000.0}, "BBB": {"df": DF, "px": 102.0, "vol": 1000.0}, "DDD": D2s["DDD"]}, TODAY, vol_adj=1.0, regime=ABOVE)
 check("freeing ONE stale holder would not make the margin fit (two held, over the limit) -> no pointless rotation",
       st["positions"]["DDD"]["slot"] is False and st["stats"]["capital"]["rotated"] == 0 and st["positions"]["AAA"]["slot"] is True and st["positions"]["BBB"]["slot"] is True)
+sb.CAPITAL_ACCOUNT = _cap0
+sb.BROKER_SQUAREOFF = _bsq0
+
+print("BR: margin call -> forced square-off, like a real broker")
+def two_pos():
+    s_ = fresh(); s_["positions"]["AAA"] = mk2("AAA", RECENT, 100.0, slot=True); s_["positions"]["BBB"] = mk2("BBB", RECENT, 102.0, slot=True); return s_
+D_AB = {"AAA": {"df": DF, "px": 100.0, "vol": 1000.0}, "BBB": {"df": DF, "px": 102.0, "vol": 1000.0}}
+sb.CAPITAL_ACCOUNT = 2_500.0                       # margin AAA 1,800 + BBB 1,836 = 3,636 > equity 2,500 -> margin call; target 90% x equity = 2,241
+st = two_pos(); ev_ = sb.run_day(st, UNI[:2], D_AB, TODAY, vol_adj=1.0, regime=ABOVE)
+sq = [e for e in ev_ if e["event"] == "MARGIN_SQUAREOFF"]
+check("equity below margin -> the LARGEST-margin position (BBB) is squared off and the broker stops once margin <= 90% of equity (AAA stays)",
+      len(sq) == 1 and sq[0]["symbol"] == "BBB" and sq[0]["replaced_by"] == "MARGIN CALL" and st["positions"]["BBB"]["slot"] is False and st["positions"]["AAA"]["slot"] is True, f"({[e['symbol'] for e in sq]})")
+check("the square-off is booked in the capital ledger (net of costs) and counted; the position stays open in the signal ledger; no stray rotation count",
+      st["stats"]["capital"]["n"] == 1 and st["stats"]["capital"]["squared_off"] == 1 and st["stats"]["capital"]["margin_calls"] == 1 and st["stats"]["capital"].get("rotated", 0) == 0
+      and "BBB" in st["positions"] and st["stats"]["signal"]["n"] == 0)
+check("after the square-off the account snapshot shows no shortfall", st["account"]["capital"]["shortfall"] is False and "shortfall_days" not in st["stats"]["capital"])
+sb.CAPITAL_ACCOUNT = 1_000.0                       # even one position's margin exceeds equity: the broker keeps squaring off until the target is met
+st = two_pos(); ev_ = sb.run_day(st, UNI[:2], D_AB, TODAY, vol_adj=1.0, regime=ABOVE)
+check("a deep shortfall squares off both positions, largest margin first", [e["symbol"] for e in ev_ if e["event"] == "MARGIN_SQUAREOFF"] == ["BBB", "AAA"])
+sb.CAPITAL_ACCOUNT = 2_500.0
+sb.run_day(st := two_pos(), UNI[:2], D_AB, TODAY, vol_adj=1.0, regime=ABOVE); sb.run_day(st, UNI[:2], D_AB, TODAY, vol_adj=1.0, regime=ABOVE)
+check("a second run the same day does not square off or count another call", st["stats"]["capital"]["margin_calls"] == 1 and st["stats"]["capital"]["squared_off"] == 1)
+sb.BROKER_SQUAREOFF = False
+st = two_pos(); ev_ = sb.run_day(st, UNI[:2], D_AB, TODAY, vol_adj=1.0, regime=ABOVE)
+check("BROKER_SQUAREOFF = False (the revert switch): the shortfall is only flagged, nothing is closed", not [e for e in ev_ if e["event"] == "MARGIN_SQUAREOFF"] and st["account"]["capital"]["shortfall"] is True)
+sb.BROKER_SQUAREOFF = _bsq0
+sb.CAPITAL_ACCOUNT = 100_000.0
+st = two_pos(); ev_ = sb.run_day(st, UNI[:2], D_AB, TODAY, vol_adj=1.0, regime=ABOVE)
+check("equity above margin -> no margin call", not [e for e in ev_ if e["event"] == "MARGIN_SQUAREOFF"] and st["stats"]["capital"].get("margin_calls", 0) == 0)
 sb.CAPITAL_ACCOUNT = _cap0
 
 print("CS: the unleveraged cash ledger (5 x 20% of equity, shares, delivery costs, stale rotation)")
