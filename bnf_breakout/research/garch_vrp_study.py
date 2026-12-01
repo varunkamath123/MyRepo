@@ -177,6 +177,7 @@ def main(nifty_csv, vix_csv=None):
     px, vx = load(nifty_csv, vix_csv)
     print(f'NIFTY {px.index[0].date()}..{px.index[-1].date()} ({len(px)} closes); VIX {vx.index[0].date()}..{vx.index[-1].date()}')
     df = build(px, vx)
+    keep = {}
     print(f'forecast days {df.index[0].date()}..{df.index[-1].date()}: {len(df)}')
 
     for h in (H_PRIMARY, 5):
@@ -197,12 +198,11 @@ def main(nifty_csv, vix_csv=None):
             print(f'  [{name}] rank corr (forecast - VIX) vs (RV - VIX): {spearman(d[col] - d["vix"], vrp):+.3f}')
             describe(f'[{name}] signal: unhedged straddle proxy (x prem)', d.loc[sig, f'strad{h}'])
             if h == H_PRIMARY:
-                d.attrs[name] = s_buy
+                keep[name] = s_buy
         rm = lambda c: float(np.sqrt(np.mean((d[c] - d[f'rv{h}']) ** 2)))
         print(f'  forecast RMSE vs realised: GARCH {rm(f"fc{h}"):.2f}  naive {rm(f"naive{h}"):.2f}  VIX {rm("vix"):.2f}  (vol pts)')
 
-    d21 = nonoverlap(df, H_PRIMARY)
-    g, n = d21.attrs.get('GARCH'), d21.attrs.get('naive 21d RV')
+    g, n = keep.get('GARCH'), keep.get('naive 21d RV')          # (fixed 2026-12-01 after run 1: was read off a copy)
     print('\nPRE-REGISTERED VERDICT (h = 21, buy when GARCH forecast > VIX)')
     if passes(g) and not passes(n):
         print('  PASS: worth a forward shadow of a long NIFTY monthly straddle on signal days')

@@ -304,3 +304,23 @@ option sell premium has been 0.15% since 2026-04-01 (Budget 2026). Costs were un
 
 **Consequences.** None for the verdict on the real strategy beyond the STT note: the arm never touches the position, state or
 trade log (a test asserts the real trades are identical with it on or off).
+
+### Result 2026-12-01: GARCH "buy volatility when it is cheap" - FAILED (research/garch_vrp_study.py)
+
+Pre-registration committed (9f77d09) before the first run. NIFTY daily 2011-2026, India VIX, 184 non-overlapping 21-day
+windows. (Run 1 printed "n<30" in the verdict line because the summary was read off a copied table; the numbers above it were
+right, the reporting was fixed and re-run, the rule was not touched.)
+- The base rate: VIX averaged 17.4 against 14.7 realised; the option SELLER was ahead in 79% of windows (buyer -2.6 vol points,
+  CI -3.4..-1.8, both halves negative). Same at 5 days (776 windows): -3.5 points, sellers ahead 79%.
+- On the windows where GARCH said options were cheap (forecast > VIX, 41%), the buyer still lost: -2.0 points, CI -3.4..-0.3,
+  halves -2.8/-1.3. FAIL. The unhedged straddle proxy was -10% of premium. The naive trailing-vol signal was worse (-3.7).
+- VIX itself is the best forecaster of realised vol (RMSE 6.05 vs GARCH 6.38, naive 6.78). It is biased high by ~2.6 points,
+  and that bias is the premium a seller collects. Buying it back systematically has no support here.
+- Exploratory (not judged): when GARCH was 2+ points BELOW VIX (21% of windows) the seller's margin was +4.3 points (CI +2.8..+5.8,
+  both halves), against +2.6 overall.
+
+**Pre-registered SECONDARY question for the premium arm (fixed now, before its first entry).** Does the iron condor short do
+better on entries where the GARCH(1,1) 21-day forecast (computed afterwards from daily closes up to the entry day, exactly as in
+garch_vrp_study.py) is at least 2 points below India VIX at entry? Judged only when the primary is evaluable, only if each group
+has >= 20 entries over >= 6 expiries, by the same block-bootstrap CI on the DIFFERENCE of means plus both halves. It can only
+ever modulate size inside a passing primary; it cannot rescue a failing one.
