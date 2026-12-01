@@ -369,3 +369,37 @@ Each component is judged the same way before any is reweighted; no reweighting b
 
 **Risk, stated once.** At conviction 0.5 on a Rs3.5L book a BANKNIFTY trade is ~14 lots (~Rs1.7L of premium); the 25% hard stop then
 risks ~Rs42k (12% of the book) on one trade, and three losers in a row cost about a third of it. This is the owner's explicit choice.
+
+## Amendment 2026-12-02 (b): NIFTY 100 stock-option engine (owner's call: "open trades into NIFTY 100 option trading too")
+
+**What.** `bnf_stocks.py` runs the SAME strategy code (bnf_strategy: gates, thesis exits, trail, conviction sizing) on the monthly
+options of the 96 NIFTY 100 stocks that have them, as PAPER trades in their own log (`bnf_stock_trades_<date>.jsonl`; decisions and
+skips in `bnf_stock_decisions_<date>.jsonl`). Fills: buy at the real ask, sell at the real bid, exact costs per stock lot size.
+One position per name, any number of names at once, no trade/lot caps; bounded by cash only, in ONE book shared with BANKNIFTY
+(start Rs3.5L + every closed P&L of both, minus premium open in either).
+
+**What is different from BANKNIFTY, each an untested assumption.** No OI/PCR gate and no volume gate (no per-stock chain history), so
+conviction's pcr/room parts sit at a neutral 0.5 and stock conviction tops out near 0.6-0.7. The BANKNIFTY-calibrated spot-% thresholds
+(level proximity 0.15%, thesis buffer 0.05%, confirm 0.15%, trail arm 0.30%) are multiplied by k = the stock's own median daily range /
+1.1% (BANKNIFTY's), clamped 0.7-3.0; measured k on 24 names is about 1.5-2.8 (median ~1.9), so most thresholds roughly double. Entries
+whose ATM option spread exceeds 2.0% of mid are skipped and logged: at the 2026-12-01 close the median ATM spread over the 96 names was
+2.0% (calls) / 2.8% (puts); only 28 names had both sides within 2%. That spread is a round-trip cost the index options do not have.
+
+**Evidence status.** None. The rules were derived on BANKNIFTY; nothing here shows they work on single stocks, whose option premiums
+are priced off idiosyncratic and event risk the index does not carry. The 14-year review (long_history_review.py) found the buyer's
+vol tax on NIFTY is permanent (realised/implied 0.82); no equivalent measurement exists for stock options.
+
+**Pre-registered review.** Stock trades are a SEPARATE sample from the BANKNIFTY verdict (their own log, never mixed into it). Judged
+at >= 60 closed stock trades: mean pnl_pct per trade with a bootstrap 95% CI, both halves, and the same for the 20 most-traded names
+vs the rest. Below 60 it is descriptive. Because trades are many and correlated within a day (same market move), the CI resamples
+whole DAYS. Conviction is checked the same way as for BANKNIFTY (Spearman with pnl_pct).
+
+**Found while building it: the Fyers Standard plan also limits 50 requests per MINUTE.** The reply carries code -360, the same code as
+the daily cap, and this bot answered every -360 with a 30-minute freeze of ALL calls, exits included. Fixed: a rolling 60-second window
+in the budget (everything <= 44, optional calls <= 34, the stock engine <= 18, so BANKNIFTY and the other arms always have room), and a
+back-off chosen from the message (minute: 62 s, second: 3 s, day: 30 min). Until now no workload came near 50 a minute; 96 stocks would
+have.
+
+**Request budget.** ~96 daily-candle requests (PDH/PDL, regime, range) + ~96 opening-range requests + per closed bar one batched quote
+(2 requests for 96 names) and an intraday history request for at most 15 names nearest a level + one batched mark per 30 s and one bar
+request per open position per bar. About 500-900 a day, against STOCKS_API_DAILY_MAX 1,800.

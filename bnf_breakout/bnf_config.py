@@ -204,6 +204,27 @@ PREM_TP_FRAC = 0.5                # exploratory rule: take profit at +50% of the
 PREM_SL_FRAC = 1.0                # ... or stop at a loss equal to the credit (closing cost = 2 x credit)
 PREM_CHAIN_STRIKES = 25           # optionchain strikecount: +/- 25 strikes of 50 = +/- 1,250 points
 PREM_QUOTE_BATCH = 50             # Fyers quotes accepts up to 50 symbols per request
+
+# -- NIFTY 100 stock-option engine (2026-12-02, owner's call: "open trades into NIFTY 100 option trading too") --
+# The SAME strategy (coil at a level, break toward it, same exits) on the monthly options of the NIFTY 100 stocks that have
+# them (96 of 100), as PAPER trades in their own log (bnf_stock_trades_<date>.jsonl), sharing the BANKNIFTY book and the
+# conviction sizing. One position per name, any number of names at once, bounded by cash only. See bnf_stocks.py.
+# What is NOT the same: no OI/PCR gate (no per-stock chain history), no volume gate, and the spot-% thresholds are scaled by
+# each stock's own daily range relative to BANKNIFTY's (STOCKS_REF_DAILY_RANGE_PCT), because they were calibrated on BANKNIFTY.
+STOCKS_ENABLED = True
+STOCKS_UNIVERSE_FILE = 'nifty100_universe.json'
+STOCKS_REF_DAILY_RANGE_PCT = 1.1  # BANKNIFTY median daily (high-low)/open, 2023-26 (long_history_review.py: 0.94-1.17 by year)
+STOCKS_SCALE_MIN = 0.7
+STOCKS_SCALE_MAX = 3.0
+STOCKS_MAX_SPREAD_PCT = 2.0       # skip an entry whose ATM option spread (ask-bid)/mid exceeds this; liquid names are ~0.5-1.5%
+STOCKS_MAX_CANDIDATES_PER_BAR = 15   # at most this many names get an intraday history request per bar (closest to a level first)
+STOCKS_PRESCREEN_SLACK_PCT = 0.05    # the quote prescreen is this much looser than LEVEL_PROX_PCT (x the stock's scale)
+STOCKS_API_DAILY_MAX = 1800       # requests the engine may spend a day (budget refuses non-essential ones beyond it)
+STOCKS_POLL_SECONDS = 30          # premium poll for open stock positions (one batched request for all of them)
+STOCKS_STEP_SOFT_SECONDS = 6      # one engine step never works longer than this, so BANKNIFTY's loop is never starved
+STOCKS_CTX_DAYS = 100             # calendar days of daily candles read for PDH/PDL and the regime
+STOCKS_MIN_PRIOR_SESSIONS = 25
+STOCKS_OR_FETCH_AT = '09:50'      # opening range (first 6 bars) is read once per name after this time
 OI_SOURCE = 'fyers'             # 'fyers' | 'nse'. Where the GATE reads its chain from. 'fyers' = the broker's option
                                   # chain for the series the bot actually TRADES (the next monthly on the nearest
                                   # series' expiry day), ~77 calls/day. 'nse' = NSE's public page, which only ever
@@ -276,6 +297,12 @@ EXIT_POLL_SECONDS = 20
 MAX_API_CALLS_PER_DAY = 3000      # 60% of the plan; entries stop scanning past
                                   # this, exits NEVER stop
 API_MIN_GAP_SECONDS = 0.35        # stays under 5 requests/second
+# FOUND 2026-12-02: the Standard plan ALSO allows only 50 requests/MINUTE ('You've reached the Standard plan limit of 50
+# requests/minute', returned with code -360, the same code as the daily cap, which this bot used to answer with a 30-minute
+# freeze of EVERY call, exits included). These keep the whole process under it, with headroom:
+API_MAX_PER_MINUTE = 44           # no call of any kind beyond this many in any rolling 60 s
+API_OPTIONAL_PER_MINUTE = 34      # non-essential calls stop here, leaving 10 for exits and pricing
+STOCKS_PER_MINUTE = 18            # the stock engine's optional calls stop here, leaving 16 for BANKNIFTY and the other arms
 RATE_LIMIT_BACKOFF_SECONDS = 1800 # on a daily-cap error, wait half an hour
 
 # ── option-chain recorder: LOGGING ONLY (bnf_chain.py) ───────────────────────
@@ -361,6 +388,15 @@ def validate() -> list:
             p.append('PREM_TP_FRAC must be in (0,1) and PREM_SL_FRAC positive')
         if not (3 <= PREM_QUOTE_BATCH <= 50):
             p.append('PREM_QUOTE_BATCH must be 3..50 (Fyers limit)')
+    if STOCKS_ENABLED:
+        if not (0 < STOCKS_SCALE_MIN <= 1.0 <= STOCKS_SCALE_MAX):
+            p.append('STOCKS_SCALE_MIN must be <= 1 <= STOCKS_SCALE_MAX')
+        if STOCKS_MAX_SPREAD_PCT <= 0 or STOCKS_MAX_CANDIDATES_PER_BAR < 1 or STOCKS_STEP_SOFT_SECONDS < 1:
+            p.append('STOCKS_MAX_SPREAD_PCT, STOCKS_MAX_CANDIDATES_PER_BAR and STOCKS_STEP_SOFT_SECONDS must be positive')
+        if not (STOCKS_PER_MINUTE < API_OPTIONAL_PER_MINUTE < API_MAX_PER_MINUTE <= 48):
+            p.append('need STOCKS_PER_MINUTE < API_OPTIONAL_PER_MINUTE < API_MAX_PER_MINUTE <= 48 (the plan allows 50/minute)')
+        if STOCKS_POLL_SECONDS < 10:
+            p.append('STOCKS_POLL_SECONDS under 10 would hammer the API')
     if OI_GATE_ENABLED and not (OI_USE_PCR or OI_USE_WALLS):
         p.append('OI_GATE_ENABLED with neither OI_USE_PCR nor OI_USE_WALLS gates nothing')
     if PAPER_TRADE_MODE is not True:

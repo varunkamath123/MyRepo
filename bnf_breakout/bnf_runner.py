@@ -41,6 +41,7 @@ import bnf_config as cfg
 import bnf_data
 import bnf_overnight
 import bnf_premium
+import bnf_stocks
 import bnf_shadow
 import bnf_strategy as S
 
@@ -73,7 +74,7 @@ def _atomic_write(path: str, obj) -> None:
 class Runner:
     def __init__(self, broker, c=cfg, clock=None, sleep=time.sleep, history=None,
                  state_dir=None, log_dir=None, logger=None, is_holiday=None,
-                 reload_client=None, chain=None, pcr_hist=None, chain_log=None, shadow=None, shadow_pw=None, shadow_early=None, overnight=None, premium=None):
+                 reload_client=None, chain=None, pcr_hist=None, chain_log=None, shadow=None, shadow_pw=None, shadow_early=None, overnight=None, premium=None, stocks=None):
         self.b, self.c, self.sleep = broker, c, sleep
         self.clock = clock or (lambda: datetime.now(IST))
         self.state_dir = state_dir or c.STATE_DIR
@@ -110,6 +111,10 @@ class Runner:
             bnf_premium.PremiumShadow(broker, c, self.state_dir, self.log_dir, append=self._append,
                                       logger=self.log)
             if getattr(c, 'SHADOW_PREMIUM_ENABLED', False) and broker is not None else None)
+        self.stocks = stocks if stocks is not None else (
+            bnf_stocks.StockOptions(broker, c, self.state_dir, self.log_dir, append=self._append, logger=self.log,
+                                    pnls_fn=self._trade_pnls, deployed_fn=self._deployed_premium)
+            if getattr(c, 'STOCKS_ENABLED', False) and broker is not None else None)
         self.ctx = None
         self.day = None
         self.state = None
@@ -150,6 +155,11 @@ class Runner:
         os.makedirs(self.log_dir, exist_ok=True)
         with open(os.path.join(self.log_dir, name), 'a', encoding='utf-8') as fh:
             fh.write(json.dumps(_jsonable(rec)) + '\n')
+
+    def _deployed_premium(self) -> float:
+        """Premium the BANKNIFTY position has open right now (the stock engine's free cash excludes it)."""
+        p = (self.state or {}).get('position')
+        return float(p['entry_premium'] * p['lots'] * self.c.LOT_SIZE) if p else 0.0
 
     def _trade_pnls(self) -> list:
         out = []
@@ -297,7 +307,7 @@ class Runner:
             secs = self._step(now)
             if any(a is not None and a.active() for a in (self.shadow, self.shadow_pw, self.shadow_early)):
                 secs = min(secs, float(self.c.SHADOW_POLL_SECONDS))      # wake in time to poll a shadow
-            for arm in (self.overnight, self.premium):
+            for arm in (self.overnight, self.premium, self.stocks):
                 if arm is not None:
                     hint = arm.wake_secs(now)                           # wake in time for a due sample / mark
                     if hint is not None:
@@ -354,6 +364,11 @@ class Runner:
                 self.premium.step(now)
             except Exception as e:
                 self.log.warning(f'[PREM] step failed: {e}')
+        if self.stocks is not None:
+            try:
+                self.stocks.step(now)
+            except Exception as e:
+                self.log.warning(f'[STK] step failed: {e}')
         return secs
 
     def _ensure_client(self, now: datetime, day: str) -> bool:
@@ -457,7 +472,9 @@ class Runner:
         fill = self._buy_fill(q)
         bs = S.book_state(self._trade_pnls(), self.c)
         if getattr(self.c, 'SIZING_MODE', 'risk') == 'conviction':
-            sz = S.size_lots_conviction(fill, bs, (d.conviction or {}).get('score', 0.0), self.c)
+            x_pnl, x_dep = self.stocks.book_extra() if self.stocks is not None else (0.0, 0.0)
+            bs = dict(bs, book=bs['book'] + x_pnl)            # one book: the stock engine's closed P&L counts, its open premium is not free
+            sz = S.size_lots_conviction(fill, bs, (d.conviction or {}).get('score', 0.0), self.c, free_cash=bs['book'] - x_dep)
         else:
             sz = S.size_lots(fill, bs, self.c)
         if sz['lots'] < 1:
@@ -596,6 +613,7 @@ class Runner:
                 shadow_early=(self.shadow_early.status() if self.shadow_early is not None else None),
                 shadow_overnight=(self.overnight.status() if self.overnight is not None else None),
                 shadow_premium=(self.premium.status() if self.premium is not None else None),
+                stocks=(self.stocks.status() if self.stocks is not None else None),
                 api_by_label=getattr(bb, 'by_label', None)))
         except Exception:
             pass
@@ -650,7 +668,9 @@ def main(argv: list) -> int:
         log.warning(f'[AUTH] no usable token yet ({e}); will retry when the market opens')
         fyers = None
     today = datetime.now(IST).strftime('%Y-%m-%d')
-    budget = bnf_broker.ApiBudget(state_dir, cfg.MAX_API_CALLS_PER_DAY, cfg.API_MIN_GAP_SECONDS, today)
+    budget = bnf_broker.ApiBudget(state_dir, cfg.MAX_API_CALLS_PER_DAY, cfg.API_MIN_GAP_SECONDS, today,
+                                  per_minute=cfg.API_MAX_PER_MINUTE, optional_per_minute=cfg.API_OPTIONAL_PER_MINUTE,
+                                  stocks_per_minute=cfg.STOCKS_PER_MINUTE)
     broker = bnf_broker.Broker(fyers, budget, log)
     logs = os.path.join(state_dir, 'logs')
     nse = bnf_chain.ChainRecorder(logs, logger=log) if cfg.CHAIN_RECORD_ENABLED else None

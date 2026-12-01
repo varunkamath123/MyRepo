@@ -13,6 +13,7 @@ import json
 import os
 import sys
 import tempfile
+import time as time_mod
 import types
 from datetime import date, datetime, timedelta
 
@@ -73,6 +74,7 @@ def mk_cfg(**kw):
     ns.OI_ON_MISSING = 'block'        # shipped is 'pass' since 2026-11-26; the older tests exercise the strict form
     ns.SHADOW_OVERNIGHT_ENABLED = False   # the overnight arm has its own section (and fake exchange)
     ns.SHADOW_PREMIUM_ENABLED = False     # the NIFTY premium arm has its own section (and fake exchange)
+    ns.STOCKS_ENABLED = False             # the stock engine has its own section (and fake exchange)
     # the shipped sizing/caps changed on 2026-12-02 (Rs3.5L book, no caps, conviction sizing); the older tests exercise the
     # earlier regime, and the conviction section tests the shipped one
     ns.STARTING_CAPITAL = 50_000
@@ -2627,6 +2629,309 @@ if pc_ is not None:
     want = max(1, int((350_000 * min(pc_['conviction']['score'], 1.0)) // (pc_['entry_premium'] * 30)))
     eq('RUNNER: lots = floor(book x conviction / cost of one lot), no cap', pc_['lots'], want)
     ok('RUNNER: the conviction and its five parts are on the position', set(pc_['conviction']['parts']) == {'level', 'coil', 'regime', 'pcr', 'room'})
+
+# --- 8m5. NIFTY 100 stock-option engine ---
+print('\n--- NIFTY 100 stock-option engine ---')
+import calendar as _cal             # noqa: E402
+import csv as _csv                  # noqa: E402
+import io as _io                    # noqa: E402
+import bnf_stocks as SK             # noqa: E402
+
+
+def mrow(under, lot, exp_dt, strike, ot, mon):
+    row = [''] * 21
+    row[3], row[8] = str(lot), str(_cal.timegm(exp_dt.timetuple()))
+    row[9] = f'NSE:{under}26{mon}{strike}{ot}'
+    row[13], row[15], row[16] = under, str(float(strike)), ot
+    return row
+
+
+def master_text(names=('AAA', 'BBB', 'CCC'), lots=(100, 250, 50)):
+    buf = _io.StringIO()
+    w = _csv.writer(buf)
+    for n, lot in zip(names, lots):
+        for exp_dt, mon in ((datetime(2026, 10, 27, 10, 0), 'OCT'), (datetime(2026, 11, 24, 10, 0), 'NOV')):
+            for k in (980, 1000, 1020):
+                for ot in ('CE', 'PE'):
+                    w.writerow(mrow(n, lot, exp_dt, k, ot, mon))
+    w.writerow(mrow('OTHER', 10, datetime(2026, 10, 27, 10, 0), 500, 'CE', 'OCT'))
+    return buf.getvalue()
+
+
+mst = SK.parse_master(master_text(), {'AAA', 'BBB', 'CCC'})
+eq('the master keeps only the wanted names, with lot size, expiries and strikes', (sorted(mst), mst['BBB']['lot'], sorted(mst['AAA']['exp']),
+   sorted(mst['AAA']['exp']['2026-10-27'])), (['AAA', 'BBB', 'CCC'], 250, ['2026-10-27', '2026-11-24'], [980.0, 1000.0, 1020.0]))
+eq('ATM contract: nearest strike to the spot, call for a long', SK.pick_contract(mst['AAA'], 1004.0, 1, date(2026, 10, 22), 2),
+   ('NSE:AAA26OCT1000CE', 1000.0, '2026-10-27', 100))
+eq('...a put for a short, and the strike follows the spot', SK.pick_contract(mst['AAA'], 1013.0, -1, date(2026, 10, 22), 2)[:2],
+   ('NSE:AAA26OCT1020PE', 1020.0))
+eq('an expiry with fewer than MIN_DAYS left is skipped (Mon 26 Oct -> the November series)',
+   SK.pick_contract(mst['AAA'], 1000.0, 1, date(2026, 10, 26), 2)[2], '2026-11-24')
+eq('a name with no listed options has no contract', SK.pick_contract(None, 1000.0, 1, date(2026, 10, 22), 2), None)
+
+IST_ = D.IST
+
+
+def dcandles(n=60, o=1000.0, h=1011.0, l=989.0, c=1000.0, upto=date(2026, 10, 21)):
+    out, d = [], upto
+    while len(out) < n:
+        if d.weekday() < 5:
+            out.append([datetime(d.year, d.month, d.day, 9, 15, tzinfo=IST_).timestamp(), o, h, l, c, 1e6])
+        d -= timedelta(days=1)
+    return out[::-1]
+
+
+cD = mk_cfg(STOCKS_MIN_PRIOR_SESSIONS=25)
+dc = SK.daily_context(dcandles(), '2026-10-22', cD)
+eq('daily context: PDH/PDL are the last prior session, the median daily range is read, 60 sessions counted',
+   (dc['pdh'], dc['pdl'], round(dc['med_range'], 2), dc['n_prior'], dc['last_day']), (1011.0, 989.0, 2.2, 60, '2026-10-21'))
+eq('...today and later never count (no look-ahead)', SK.daily_context(dcandles(upto=date(2026, 10, 22)), '2026-10-22', cD)['last_day'], '2026-10-21')
+eq('...too few sessions is None, not a guess', SK.daily_context(dcandles(10), '2026-10-22', cD), None)
+eq('scale: a stock with twice BANKNIFTY\'s daily range gets thresholds x2', round(SK.scale_for(2.2, cD), 3), 2.0)
+eq('...clamped on both sides', (SK.scale_for(0.1, cD), SK.scale_for(50.0, cD)), (cD.STOCKS_SCALE_MIN, cD.STOCKS_SCALE_MAX))
+sc_ = SK.stock_cfg(cD, 250, 2.0)
+eq('per-stock config: own lot, OI and volume gates off, spot-% thresholds x k, the rest untouched',
+   (sc_.LOT_SIZE, sc_.OI_GATE_ENABLED, sc_.VOLUME_MODE, round(sc_.LEVEL_PROX_PCT, 3), round(sc_.TRAIL_ARM_INDEX_PCT, 3), sc_.HARD_STOP_PREMIUM_PCT),
+   (250, False, 'off', round(cD.LEVEL_PROX_PCT * 2, 3), round(cD.TRAIL_ARM_INDEX_PCT * 2, 3), cD.HARD_STOP_PREMIUM_PCT))
+eq('spread %% of mid', round(SK.spread_pct(dict(bid=99.0, ask=101.0)), 3), 2.0)
+eq('...none without two sides', SK.spread_pct(dict(bid=None, ask=101.0)), None)
+eq('prescreen: nearest level and its distance', SK.prescreen(dict(lp=1010.0, high_price=1010.5, low_price=995.0), dict(pdh=1011.0, pdl=989.0), (1005.0, 999.0), 0.2)[1], 'DAYH')
+eq('...no price, no screen', SK.prescreen(dict(lp=0), dict(pdh=1.0, pdl=1.0), None, 0.2), None)
+
+
+class FakeStkFyers:
+    """History (daily + 5-minute) and quotes (equities + options) for three stocks, driven by a settable clock."""
+    def __init__(self, base=1000.0):
+        self.now, self.base, self.fail = None, base, False
+        self.tape = flat_tape(base, rng_pts=0.1)
+        self.n = dict(D=0, B5=0, Q=0)
+        self.opt = {}
+        self.daily = dcandles()
+
+    def history(self, req):
+        if self.fail:
+            return dict(s='error', code=500, message='boom')
+        if req['resolution'] == 'D':
+            self.n['D'] += 1
+            return dict(s='ok', candles=self.daily)
+        self.n['B5'] += 1
+        t = self.tape
+        out = []
+        for i in range(len(t['T'])):
+            op = at(t['T'][i], 0)
+            if op <= self.now:
+                out.append([op.timestamp(), t['O'][i], t['H'][i], t['L'][i], t['C'][i], t['V'][i]])
+        return dict(s='ok', candles=out)
+
+    def quotes(self, req):
+        if self.fail:
+            return dict(s='error', code=500, message='boom')
+        self.n['Q'] += 1
+        d = []
+        for s in req['symbols'].split(','):
+            if s.endswith('-EQ'):
+                d.append(dict(n=s, s='ok', v=dict(lp=self.base, high_price=self.base + 0.05, low_price=self.base - 0.05)))
+            else:
+                b, a = self.opt.get(s, (99.0, 101.0))
+                d.append(dict(n=s, s='ok', v=dict(lp=(a + b) / 2, bid=b, ask=a)))
+        return dict(s='ok', d=d)
+
+
+def stk_rig(pnls=None, deployed=0.0, **kw):
+    fy = FakeStkFyers()
+    d_ = tempfile.mkdtemp()
+    bud = BR.ApiBudget(d_, 10 ** 6, 0.0, DAY, sleep=lambda s: None)
+    brk_ = BR.Broker(fy, bud, None)
+    c_ = mk_cfg(STOCKS_ENABLED=True, SIZING_MODE='conviction', STARTING_CAPITAL=350_000, MAX_TRADES_PER_DAY=10 ** 6,
+                COOLDOWN_BARS_AFTER_LOSS=0, DD_THROTTLE_ENABLED=False, **dict(RELAXED, **kw))
+    out = []
+    eng = SK.StockOptions(brk_, c_, d_, d_, append=lambda n, r: out.append((n, r)), universe=['AAA', 'BBB', 'CCC'],
+                          master_fn=lambda: master_text(), pnls_fn=lambda: list(pnls or []), deployed_fn=lambda: deployed)
+    return fy, brk_, eng, out, d_, c_
+
+
+def go_(fy, eng, hhmm, sec=10, day=DAY):
+    fy.now = at(hhmm, sec, day)
+    eng.step(fy.now)
+
+
+fyS, brS, engS, outS, dirS, cfS = stk_rig()
+fyS.opt.update({'NSE:CCC26OCT1000CE': (80.0, 120.0), 'NSE:CCC26OCT1000PE': (80.0, 120.0)})
+go_(fyS, engS, '09:05')
+eq('the contract master is loaded once a day (96 names in production; here 3)', sorted(engS.master), ['AAA', 'BBB', 'CCC'])
+eq('nothing is requested before 09:10', (fyS.n['D'], fyS.n['Q']), (0, 0))
+go_(fyS, engS, '09:10')
+eq('at 09:10 one DAILY request per name builds PDH/PDL and the regime', (fyS.n['D'], sorted(engS.ctx), engS.ctx['AAA']['pdh']), (3, ['AAA', 'BBB', 'CCC'], 1011.0))
+go_(fyS, engS, '09:50', 5)
+eq('after 09:50 the opening range is read once per name (first 6 bars)', (fyS.n['B5'], engS.orng['AAA']), (3, (1000.05, 999.95)))
+go_(fyS, engS, '09:51')
+eq('...and never again', fyS.n['B5'], 3)
+go_(fyS, engS, '10:35', 10)
+ent = sorted(engS.st['open'])
+eq('at 10:35 the two liquid names are entered; the one whose spread is 40% is skipped and logged', ent, ['AAA', 'BBB'])
+sk = [r for n, r in outS if n.startswith('bnf_stock_decisions') and r.get('skipped')]
+ok('...with the reason on record', len(sk) == 1 and sk[0]['underlying'] == 'CCC' and 'spread' in sk[0]['skipped'], sk)
+pa, pb = engS.st['open']['AAA'], engS.st['open']['BBB']
+ok('each position has its own lot size, conviction with five parts, and the scale used',
+   (pa['lot'], pb['lot']) == (100, 250) and set(pa['conviction']['parts']) == {'level', 'coil', 'regime', 'pcr', 'room'} and pa['scale_k'] == 2.0)
+cost_a, cost_b = pa['entry_premium'] * pa['lots'] * pa['lot'], pb['entry_premium'] * pb['lots'] * pb['lot']
+ok('lots follow conviction and the cash left: together they never deploy more than the book', cost_a + cost_b <= 350_000, (cost_a, cost_b))
+ok('...and the second sees less cash than the first', ('book=' in pa['sizing']) and float(pb['sizing'].split('book=')[1].split()[0].replace(',', '')) < float(pa['sizing'].split('book=')[1].split()[0].replace(',', '')))
+eq('all stock requests so far are on the stock labels (budgeted, non-essential)', sorted(set(brS.budget.by_label) - {'stk_daily', 'stk_bars', 'stk_quote', 'stk_mark', 'quote'}), [])
+ok('open positions ask for a poll every STOCKS_POLL_SECONDS', engS.wake_secs(at('10:36', 0)) == 30.0)
+
+# an option collapses: the hard stop closes it from the poll, at the real bid, with exact costs
+sym_a = pa['symbol']
+fyS.opt[sym_a] = (70.0, 72.0)
+go_(fyS, engS, '10:36', 10)
+tr = [r for n, r in outS if n.startswith('bnf_stock_trades') and r.get('kind') != 'abandoned']
+eq('the premium stop closes AAA only', (sorted(engS.st['open']), tr[0]['underlying'], tr[0]['kind']), (['BBB'], 'AAA', 'stop'))
+approx('...gross is (bid - entry ask) x lots x lot size', tr[0]['gross'], (70.0 - pa['entry_premium']) * pa['lots'] * 100, 0.01)
+ok('...costs are the exact round trip for this stock\'s lot size', abs(tr[0]['costs'] - S.round_trip_cost(pa['entry_premium'], 70.0, pa['lots'], SK.stock_cfg(cfS, 100, 1.0))) < 0.01)
+approx('...and the engine\'s P&L is the sum of its trades', engS.st['pnl_total'], sum(r['pnl_net'] for r in tr), 0.01)
+ok('...the trade carries the conviction and spread it was entered on', tr[0]['conviction']['score'] > 0 and tr[0]['entry_spread_pct'] == 2.0)
+fyS.opt[sym_a] = (99.0, 101.0)
+go_(fyS, engS, '10:40', 10)
+eq('no cooldown, no per-day cap: the same name is entered again on the next bar', sorted(engS.st['open']), ['AAA', 'BBB'])
+eq('...three entries so far today', engS.st['opened_today'], 3)
+
+# restart in the middle of the day: positions, and the context, survive
+eng2 = SK.StockOptions(brS, cfS, dirS, dirS, append=lambda n, r: outS.append((n, r)), universe=['AAA', 'BBB', 'CCC'],
+                       master_fn=lambda: master_text())
+eng2.step(at('10:41', 5))
+eq('a restart keeps the open positions and the day\'s context (no new daily requests)', (sorted(eng2.st['open']), len(eng2.ctx), fyS.n['D']), (['AAA', 'BBB'], 3, 3))
+
+go_(fyS, engS, '15:00', 10)
+fc = [r for n, r in outS if n.startswith('bnf_stock_trades') and r.get('kind') == 'force_close']
+eq('at 15:00 every open stock position is force-closed', (len(fc), engS.st['open']), (2, {}))
+ok('...at the bid (flat tape, so a small loss of the spread plus costs)', all(r['exit_premium'] == 99.0 for r in fc))
+eq('three entries, three exits, in their own log', engS.st['n_closed'], 3)
+
+# one book: the other book's losses and deployed premium shrink the cash a stock trade may use
+fyK, brK, engK, outK, dirK, cfK = stk_rig(pnls=[-100_000.0], deployed=50_000.0)
+fyK.opt.update({'NSE:CCC26OCT1000CE': (80.0, 120.0), 'NSE:CCC26OCT1000PE': (80.0, 120.0)})
+approx('free cash = start + BANKNIFTY P&L + stock P&L - BANKNIFTY premium open - stock premium open', engK._free_cash(), 350_000 - 100_000 - 50_000, 0.01)
+for hh, ss in (('09:10', 10), ('09:50', 5), ('10:35', 10)):
+    go_(fyK, engK, hh, ss)
+ok('...and the lots are sized from that smaller cash', all(p['lots'] * p['lot'] * p['entry_premium'] <= 200_000 for p in engK.st['open'].values()) and len(engK.st['open']) == 2)
+eq('book_extra feeds the BANKNIFTY runner: (closed stock P&L, premium deployed)', (engK.book_extra()[0], round(engK.book_extra()[1])),
+   (0.0, round(sum(p['entry_premium'] * p['lots'] * p['lot'] for p in engK.st['open'].values()))))
+
+# budget: past STOCKS_API_DAILY_MAX the engine asks for nothing more that is optional
+fyU, brU, engU, outU, dirU, cfU = stk_rig(STOCKS_API_DAILY_MAX=2)
+go_(fyU, engU, '09:10')
+eq('past the daily cap the engine stops building context', (fyU.n['D'], len(engU.ctx)), (2, 2))
+go_(fyU, engU, '09:51')
+go_(fyU, engU, '10:35')
+eq('...and makes no scan requests either', (fyU.n['Q'], fyU.n['B5']), (0, 0))
+# failures
+fyX, brX, engX, outX, dirX, cfX = stk_rig()
+fyX.fail = True
+go_(fyX, engX, '09:10')
+eq('a failing API builds no context and does not raise', len(engX.ctx), 0)
+fyX.fail = False
+go_(fyX, engX, '09:11')
+eq('...and the next step retries', len(engX.ctx), 3)
+# a bar noticed too late is not traded on
+fyL, brL, engL, outL, dirL, cfL = stk_rig()
+for hh, ss in (('09:10', 10), ('09:50', 5)):
+    go_(fyL, engL, hh, ss)
+go_(fyL, engL, '10:38', 0)
+eq('a bar more than 150 s old is not traded on (the price has moved on)', (engL.st['open'], fyL.n['Q']), ({}, 0))
+ok('the shipped config validates with the engine on', bnf_config.validate() == [] and bnf_config.STOCKS_ENABLED is True)
+ok('validate() rejects a poll interval that would hammer the API', any('STOCKS_POLL_SECONDS' in x for x in validate_with(STOCKS_POLL_SECONDS=2)))
+
+# runner level
+rE = Rig(flat_tape(55800), MAX_TRADES_PER_DAY=1)
+fyR = FakeStkFyers()
+bdR = BR.ApiBudget(tempfile.mkdtemp(), 10 ** 6, 0.0, DAY, sleep=lambda s: None)
+rE.r.stocks = SK.StockOptions(BR.Broker(fyR, bdR, None), mk_cfg(STOCKS_ENABLED=True, **RELAXED), tempfile.mkdtemp(), tempfile.mkdtemp(),
+                              universe=['AAA'], master_fn=lambda: master_text())
+rE.r.stocks.step = lambda now: (_ for _ in ()).throw(RuntimeError('boom'))
+rE.go('09:55')
+rE.go('10:35')
+ok('RUNNER: a failure inside the stock engine does not stop a real BANKNIFTY entry', rE.r.state['position'] is not None)
+rOn_s, rOff_s = Rig(flat_tape(55800), MAX_TRADES_PER_DAY=1), Rig(flat_tape(55800), MAX_TRADES_PER_DAY=1)
+fyR2 = FakeStkFyers()
+rOn_s.r.stocks = SK.StockOptions(BR.Broker(fyR2, BR.ApiBudget(tempfile.mkdtemp(), 10 ** 6, 0.0, DAY, sleep=lambda s: None), None),
+                                 mk_cfg(STOCKS_ENABLED=True, **RELAXED), tempfile.mkdtemp(), tempfile.mkdtemp(),
+                                 universe=['AAA', 'BBB', 'CCC'], master_fn=lambda: master_text())
+for r_ in (rOn_s, rOff_s):
+    r_.go('09:55')
+    r_.go('10:35')
+    r_.ff.premium['*'] = dict(lp=520.0, bid=519.0, ask=521.0)
+    r_.go('10:40', 5)
+    r_.go('15:00', 10)
+eq('THE REAL BANKNIFTY TRADES ARE IDENTICAL with the stock engine on or off', [(t['symbol'], t['kind'], t['pnl_net']) for t in rOn_s.trades()],
+   [(t['symbol'], t['kind'], t['pnl_net']) for t in rOff_s.trades()])
+ok('RUNNER: the heartbeat reports the engine', 'stocks' in json.load(open(os.path.join(rOn_s.dir, 'status.json'))))
+
+# conviction sizing sees the stock book: BANKNIFTY runner subtracts open stock premium and adds stock P&L
+rB_ = Rig(flat_tape(55800), SIZING_MODE='conviction', STARTING_CAPITAL=350_000, MAX_TRADES_PER_DAY=10 ** 6, COOLDOWN_BARS_AFTER_LOSS=0,
+          DD_THROTTLE_ENABLED=False)
+rB_.r.stocks = types.SimpleNamespace(book_extra=lambda: (0.0, 300_000.0), step=lambda now: None, wake_secs=lambda now: None,
+                                     status=lambda: {})
+rB_.go('09:55')
+rB_.go('10:35')
+pB_ = rB_.r.state['position']
+ok('RUNNER: BANKNIFTY conviction sizing treats the stock engine\'s open premium as spent cash',
+   pB_ is not None and pB_['lots'] * pB_['entry_premium'] * 30 <= 50_000, pB_ and (pB_['lots'], pB_['entry_premium']))
+
+# duplicated candles (seen live on 2026-12-02: a completed day returned twice)
+dup = [[at(HHMM[i], 0).timestamp(), 100.0 + i, 101.0 + i, 99.0 + i, 100.5 + i, 10.0] for i in range(10)]
+bd = D.candles_to_bars(dup + dup, at('11:00', 0), 5)
+eq('a day returned twice is one day: no doubled bars, still contiguous', (len(bd['T']), D.bars_are_contiguous(bd['T'], 5)), (10, True))
+
+# --- 8m6. the 50-requests-a-MINUTE limit ---
+print('\n--- per-minute request window ---')
+clk_ = [1000.0]
+bw = BR.ApiBudget(tempfile.mkdtemp(), 10 ** 6, 0.0, DAY, sleep=lambda s: None, clock=lambda: clk_[0],
+                  per_minute=10, optional_per_minute=6, stocks_per_minute=3)
+for _ in range(3):
+    bw.record('stk_bars')
+ok('three stock calls fill the stock engine\'s share', not bw.allow(False, label='stk_bars')[0] and 'stock engine' in bw.allow(False, label='stk_bars')[1])
+ok('...but other optional calls still pass', bw.allow(False, label='bars')[0])
+for _ in range(3):
+    bw.record('bars')
+ok('six calls in the minute stop every optional call', not bw.allow(False, label='bars')[0] and 'minute window' in bw.allow(False, label='bars')[1])
+ok('...while an essential call (a price, an exit) still goes', bw.allow(True, label='quote')[0])
+for _ in range(4):
+    bw.record('quote')
+ok('ten calls stop even an essential one, for now', not bw.allow(True, label='quote')[0])
+clk_[0] += 61.0
+ok('a minute later the window is empty again', bw.allow(False, label='stk_bars')[0] and bw.allow(True, label='quote')[0])
+ok('without a window configured nothing is ever refused (the older tests)', BR.ApiBudget(tempfile.mkdtemp(), 100, 0.0, DAY).allow(False, label='stk_x')[0])
+
+ffm = FakeFyers()
+ffm.quote_reply = dict(s='error', code=-360, message="You've reached the Standard plan limit of 50 requests/minute. Upgrade to Prime")
+brm = BR.Broker(ffm, BR.ApiBudget(tempfile.mkdtemp(), 100, 0.0, DAY, sleep=lambda s: None), None)
+eq('the real per-minute reply is a rate limit', brm.quote('z', True)[1], 'rate_limited')
+ok('...that freezes calls for about a minute, NOT the 30 minutes a daily cap gets', 55 < brm.budget.blocked_until - time_mod.time() < 70,
+   brm.budget.blocked_until - time_mod.time())
+ffs = FakeFyers()
+ffs.quote_reply = dict(s='error', code=-360, message="You've reached the Standard plan limit of 5 requests/second.")
+brs = BR.Broker(ffs, BR.ApiBudget(tempfile.mkdtemp(), 100, 0.0, DAY, sleep=lambda s: None), None)
+brs.quote('z', True)
+ok('...and a per-second one for a few seconds', 0 < brs.budget.blocked_until - time_mod.time() < 6)
+ok('the shipped limits sit inside the plan (stock < optional < max <= 48)',
+   bnf_config.STOCKS_PER_MINUTE < bnf_config.API_OPTIONAL_PER_MINUTE < bnf_config.API_MAX_PER_MINUTE <= 48)
+ok('validate() rejects limits that cross', any('PER_MINUTE' in x for x in validate_with(API_MAX_PER_MINUTE=60)))
+
+# the stock engine: a refused call keeps the name queued and costs nothing
+fyW, brW2, engW, outW2, dirW2, cfW2 = stk_rig()
+brW2.budget.per_minute, brW2.budget.optional_per_minute, brW2.budget.stocks_per_minute = 100, 100, 100
+for hh, ss in (('09:10', 10), ('09:50', 5)):
+    go_(fyW, engW, hh, ss)
+brW2.budget.stocks_per_minute = 1                                   # the quote scan uses it up: only ONE stock call a minute
+brW2.budget._recent = []
+go_(fyW, engW, '10:35', 10)
+eq('with the stock engine\'s minute share spent after the scan, names stay QUEUED (nothing entered, nothing lost)',
+   (sorted(engW.st['open']), len(engW._queue[1]) if engW._queue else None), ([], 3))
+brW2.budget.stocks_per_minute = 100
+brW2.budget._recent = []
+go_(fyW, engW, '10:36', 0)
+eq('...and the next step, inside the bar\'s 150 seconds, finishes them', sorted(engW.st['open']), ['AAA', 'BBB', 'CCC'])
+eq('...with the engine\'s request count taken from the budget', engW.calls, sum(v for k, v in brW2.budget.by_label.items() if k.startswith('stk_')))
 
 # --- 8n. preflight ---
 rig = Rig(flat_tape(55800))

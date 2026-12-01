@@ -1,0 +1,402 @@
+[
+ {
+  "symbol": "ABB",
+  "key": "NSE_EQ|INE117A01022"
+ },
+ {
+  "symbol": "ADANIENSOL",
+  "key": "NSE_EQ|INE931S01010"
+ },
+ {
+  "symbol": "ADANIENT",
+  "key": "NSE_EQ|INE423A01024"
+ },
+ {
+  "symbol": "ADANIGREEN",
+  "key": "NSE_EQ|INE364U01010"
+ },
+ {
+  "symbol": "ADANIPORTS",
+  "key": "NSE_EQ|INE742F01042"
+ },
+ {
+  "symbol": "ADANIPOWER",
+  "key": "NSE_EQ|INE814H01029"
+ },
+ {
+  "symbol": "AMBUJACEM",
+  "key": "NSE_EQ|INE079A01024"
+ },
+ {
+  "symbol": "APOLLOHOSP",
+  "key": "NSE_EQ|INE437A01024"
+ },
+ {
+  "symbol": "ASIANPAINT",
+  "key": "NSE_EQ|INE021A01026"
+ },
+ {
+  "symbol": "DMART",
+  "key": "NSE_EQ|INE192R01011"
+ },
+ {
+  "symbol": "AXISBANK",
+  "key": "NSE_EQ|INE238A01034"
+ },
+ {
+  "symbol": "BSE",
+  "key": "NSE_EQ|INE118H01025"
+ },
+ {
+  "symbol": "BAJAJ-AUTO",
+  "key": "NSE_EQ|INE917I01010"
+ },
+ {
+  "symbol": "BAJFINANCE",
+  "key": "NSE_EQ|INE296A01032"
+ },
+ {
+  "symbol": "BAJAJFINSV",
+  "key": "NSE_EQ|INE918I01026"
+ },
+ {
+  "symbol": "BAJAJHLDNG",
+  "key": "NSE_EQ|INE118A01012"
+ },
+ {
+  "symbol": "BANKBARODA",
+  "key": "NSE_EQ|INE028A01039"
+ },
+ {
+  "symbol": "BEL",
+  "key": "NSE_EQ|INE263A01024"
+ },
+ {
+  "symbol": "BPCL",
+  "key": "NSE_EQ|INE029A01011"
+ },
+ {
+  "symbol": "BHARTIARTL",
+  "key": "NSE_EQ|INE397D01024"
+ },
+ {
+  "symbol": "BOSCHLTD",
+  "key": "NSE_EQ|INE323A01026"
+ },
+ {
+  "symbol": "BRITANNIA",
+  "key": "NSE_EQ|INE216A01030"
+ },
+ {
+  "symbol": "CGPOWER",
+  "key": "NSE_EQ|INE067A01029"
+ },
+ {
+  "symbol": "CANBK",
+  "key": "NSE_EQ|INE476A01022"
+ },
+ {
+  "symbol": "CHOLAFIN",
+  "key": "NSE_EQ|INE121A01024"
+ },
+ {
+  "symbol": "CIPLA",
+  "key": "NSE_EQ|INE059A01026"
+ },
+ {
+  "symbol": "COALINDIA",
+  "key": "NSE_EQ|INE522F01014"
+ },
+ {
+  "symbol": "CUMMINSIND",
+  "key": "NSE_EQ|INE298A01020"
+ },
+ {
+  "symbol": "DLF",
+  "key": "NSE_EQ|INE271C01023"
+ },
+ {
+  "symbol": "DIVISLAB",
+  "key": "NSE_EQ|INE361B01024"
+ },
+ {
+  "symbol": "DRREDDY",
+  "key": "NSE_EQ|INE089A01031"
+ },
+ {
+  "symbol": "EICHERMOT",
+  "key": "NSE_EQ|INE066A01021"
+ },
+ {
+  "symbol": "ETERNAL",
+  "key": "NSE_EQ|INE758T01015"
+ },
+ {
+  "symbol": "GAIL",
+  "key": "NSE_EQ|INE129A01019"
+ },
+ {
+  "symbol": "GODREJCP",
+  "key": "NSE_EQ|INE102D01028"
+ },
+ {
+  "symbol": "GRASIM",
+  "key": "NSE_EQ|INE047A01021"
+ },
+ {
+  "symbol": "HCLTECH",
+  "key": "NSE_EQ|INE860A01027"
+ },
+ {
+  "symbol": "HDFCAMC",
+  "key": "NSE_EQ|INE127D01025"
+ },
+ {
+  "symbol": "HDFCBANK",
+  "key": "NSE_EQ|INE040A01034"
+ },
+ {
+  "symbol": "HDFCLIFE",
+  "key": "NSE_EQ|INE795G01014"
+ },
+ {
+  "symbol": "HINDALCO",
+  "key": "NSE_EQ|INE038A01020"
+ },
+ {
+  "symbol": "HAL",
+  "key": "NSE_EQ|INE066F01020"
+ },
+ {
+  "symbol": "HINDUNILVR",
+  "key": "NSE_EQ|INE030A01027"
+ },
+ {
+  "symbol": "HINDZINC",
+  "key": "NSE_EQ|INE267A01025"
+ },
+ {
+  "symbol": "POWERINDIA",
+  "key": "NSE_EQ|INE07Y701011"
+ },
+ {
+  "symbol": "HYUNDAI",
+  "key": "NSE_EQ|INE0V6F01027"
+ },
+ {
+  "symbol": "ICICIBANK",
+  "key": "NSE_EQ|INE090A01021"
+ },
+ {
+  "symbol": "ITC",
+  "key": "NSE_EQ|INE154A01025"
+ },
+ {
+  "symbol": "IOC",
+  "key": "NSE_EQ|INE242A01010"
+ },
+ {
+  "symbol": "IRFC",
+  "key": "NSE_EQ|INE053F01010"
+ },
+ {
+  "symbol": "INFY",
+  "key": "NSE_EQ|INE009A01021"
+ },
+ {
+  "symbol": "INDIGO",
+  "key": "NSE_EQ|INE646L01027"
+ },
+ {
+  "symbol": "JSWSTEEL",
+  "key": "NSE_EQ|INE019A01038"
+ },
+ {
+  "symbol": "JINDALSTEL",
+  "key": "NSE_EQ|INE749A01030"
+ },
+ {
+  "symbol": "JIOFIN",
+  "key": "NSE_EQ|INE758E01017"
+ },
+ {
+  "symbol": "KOTAKBANK",
+  "key": "NSE_EQ|INE237A01036"
+ },
+ {
+  "symbol": "LTM",
+  "key": "NSE_EQ|INE214T01019"
+ },
+ {
+  "symbol": "LT",
+  "key": "NSE_EQ|INE018A01030"
+ },
+ {
+  "symbol": "M&M",
+  "key": "NSE_EQ|INE101A01026"
+ },
+ {
+  "symbol": "MARUTI",
+  "key": "NSE_EQ|INE585B01010"
+ },
+ {
+  "symbol": "MAXHEALTH",
+  "key": "NSE_EQ|INE027H01010"
+ },
+ {
+  "symbol": "MAZDOCK",
+  "key": "NSE_EQ|INE249Z01020"
+ },
+ {
+  "symbol": "MUTHOOTFIN",
+  "key": "NSE_EQ|INE414G01012"
+ },
+ {
+  "symbol": "NTPC",
+  "key": "NSE_EQ|INE733E01010"
+ },
+ {
+  "symbol": "NESTLEIND",
+  "key": "NSE_EQ|INE239A01024"
+ },
+ {
+  "symbol": "ONGC",
+  "key": "NSE_EQ|INE213A01029"
+ },
+ {
+  "symbol": "PIDILITIND",
+  "key": "NSE_EQ|INE318A01026"
+ },
+ {
+  "symbol": "POLYCAB",
+  "key": "NSE_EQ|INE455K01017"
+ },
+ {
+  "symbol": "PFC",
+  "key": "NSE_EQ|INE134E01011"
+ },
+ {
+  "symbol": "POWERGRID",
+  "key": "NSE_EQ|INE752E01010"
+ },
+ {
+  "symbol": "PNB",
+  "key": "NSE_EQ|INE160A01022"
+ },
+ {
+  "symbol": "RELIANCE",
+  "key": "NSE_EQ|INE002A01018"
+ },
+ {
+  "symbol": "SBILIFE",
+  "key": "NSE_EQ|INE123W01016"
+ },
+ {
+  "symbol": "MOTHERSON",
+  "key": "NSE_EQ|INE775A01035"
+ },
+ {
+  "symbol": "SHRIRAMFIN",
+  "key": "NSE_EQ|INE721A01047"
+ },
+ {
+  "symbol": "ENRIN",
+  "key": "NSE_EQ|INE1NPP01017"
+ },
+ {
+  "symbol": "SIEMENS",
+  "key": "NSE_EQ|INE003A01024"
+ },
+ {
+  "symbol": "SOLARINDS",
+  "key": "NSE_EQ|INE343H01029"
+ },
+ {
+  "symbol": "SBIN",
+  "key": "NSE_EQ|INE062A01020"
+ },
+ {
+  "symbol": "SUNPHARMA",
+  "key": "NSE_EQ|INE044A01036"
+ },
+ {
+  "symbol": "TVSMOTOR",
+  "key": "NSE_EQ|INE494B01023"
+ },
+ {
+  "symbol": "TATACAP",
+  "key": "NSE_EQ|INE976I01016"
+ },
+ {
+  "symbol": "TCS",
+  "key": "NSE_EQ|INE467B01029"
+ },
+ {
+  "symbol": "TATACONSUM",
+  "key": "NSE_EQ|INE192A01025"
+ },
+ {
+  "symbol": "TMCV",
+  "key": "NSE_EQ|INE1TAE01010"
+ },
+ {
+  "symbol": "TMPV",
+  "key": "NSE_EQ|INE155A01022"
+ },
+ {
+  "symbol": "TATAPOWER",
+  "key": "NSE_EQ|INE245A01021"
+ },
+ {
+  "symbol": "TATASTEEL",
+  "key": "NSE_EQ|INE081A01020"
+ },
+ {
+  "symbol": "TECHM",
+  "key": "NSE_EQ|INE669C01036"
+ },
+ {
+  "symbol": "TITAN",
+  "key": "NSE_EQ|INE280A01028"
+ },
+ {
+  "symbol": "TORNTPHARM",
+  "key": "NSE_EQ|INE685A01028"
+ },
+ {
+  "symbol": "TRENT",
+  "key": "NSE_EQ|INE849A01020"
+ },
+ {
+  "symbol": "ULTRACEMCO",
+  "key": "NSE_EQ|INE481G01011"
+ },
+ {
+  "symbol": "UNIONBANK",
+  "key": "NSE_EQ|INE692A01016"
+ },
+ {
+  "symbol": "VBL",
+  "key": "NSE_EQ|INE200M01039"
+ },
+ {
+  "symbol": "VAML",
+  "key": "NSE_EQ|INE1CDF01017"
+ },
+ {
+  "symbol": "VEDL",
+  "key": "NSE_EQ|INE205A01025"
+ },
+ {
+  "symbol": "IDEA",
+  "key": "NSE_EQ|INE669E01016"
+ },
+ {
+  "symbol": "WIPRO",
+  "key": "NSE_EQ|INE075A01022"
+ },
+ {
+  "symbol": "ZYDUSLIFE",
+  "key": "NSE_EQ|INE010B01027"
+ }
+]
