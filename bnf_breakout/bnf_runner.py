@@ -411,7 +411,7 @@ class Runner:
             last_loss_bar=self.state.get('last_loss_bar'), oi=oi), self.c)
         rec = dict(
             ts=now.isoformat(timespec='seconds'), bar=i, t=T[i], close=float(bars['C'][i]),
-            enter=d.enter, blocked_by=d.blocked_by(),
+            enter=d.enter, blocked_by=d.blocked_by(), conviction=(d.conviction or {}).get('score'),
             gates={k: [bool(ok), det] for k, (ok, det) in d.gates.items()}, oi=oi,
             oi_would_block=bool(d.oi_would_block))
         if not d.enter and d.thesis:
@@ -456,7 +456,10 @@ class Runner:
         q = res['quote']
         fill = self._buy_fill(q)
         bs = S.book_state(self._trade_pnls(), self.c)
-        sz = S.size_lots(fill, bs, self.c)
+        if getattr(self.c, 'SIZING_MODE', 'risk') == 'conviction':
+            sz = S.size_lots_conviction(fill, bs, (d.conviction or {}).get('score', 0.0), self.c)
+        else:
+            sz = S.size_lots(fill, bs, self.c)
         if sz['lots'] < 1:
             self.log.warning(f"[ENTRY] skipped: {sz['why']}")
             self._append(f'bnf_decisions_{self.day}.jsonl', dict(
@@ -465,7 +468,7 @@ class Runner:
         pos = S.new_position(d, fill, sz['lots'])
         pos.update(symbol=res['symbol'], strike=res['strike'], expiry=str(res['expiry']),
                    opt='CE' if d.direction > 0 else 'PE', entry_time=now.isoformat(timespec='seconds'),
-                   entry_quote=q, sizing=sz['why'], book_before=bs['book'],
+                   entry_quote=q, sizing=sz['why'], book_before=bs['book'], conviction=d.conviction,
                    entry_gates={k: [bool(ok), det] for k, (ok, det) in d.gates.items()},
                    prem_best=0.0, prem_worst=0.0, polls=0)
         self.state['position'] = pos
@@ -556,7 +559,7 @@ class Runner:
             max_pnl_pct=round(pos['prem_best'] * 100, 2), min_pnl_pct=round(pos['prem_worst'] * 100, 2),
             index_best_fav=round(pos['best_fav'], 3), index_worst_adv=round(pos['worst_adv'], 3),
             gross=round(gross, 2), costs=round(cost, 2), pnl_net=round(net, 2),
-            thesis=pos['thesis'], entry_gates=pos.get('entry_gates'), sizing=pos.get('sizing'),
+            thesis=pos['thesis'], entry_gates=pos.get('entry_gates'), sizing=pos.get('sizing'), conviction=pos.get('conviction'),
             book_before=pos.get('book_before'), polls=pos['polls'],
             api_calls_today=getattr(getattr(self.b, 'budget', None), 'calls', None))
         self._append(f'bnf_trades_{self.day}.jsonl', rec)

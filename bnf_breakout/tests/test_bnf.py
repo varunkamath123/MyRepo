@@ -73,6 +73,13 @@ def mk_cfg(**kw):
     ns.OI_ON_MISSING = 'block'        # shipped is 'pass' since 2026-11-26; the older tests exercise the strict form
     ns.SHADOW_OVERNIGHT_ENABLED = False   # the overnight arm has its own section (and fake exchange)
     ns.SHADOW_PREMIUM_ENABLED = False     # the NIFTY premium arm has its own section (and fake exchange)
+    # the shipped sizing/caps changed on 2026-12-02 (Rs3.5L book, no caps, conviction sizing); the older tests exercise the
+    # earlier regime, and the conviction section tests the shipped one
+    ns.STARTING_CAPITAL = 50_000
+    ns.SIZING_MODE = 'risk'
+    ns.MAX_TRADES_PER_DAY = 2
+    ns.COOLDOWN_BARS_AFTER_LOSS = 6
+    ns.DD_THROTTLE_ENABLED = True
     for k, v in kw.items():
         setattr(ns, k, v)
     return ns
@@ -119,7 +126,7 @@ def flat_tape(base, n=75, rng_pts=6.0):
 print('\n--- config ---')
 eq('the shipped config is coherent', bnf_config.validate(), [])
 eq('paper only', bnf_config.PAPER_TRADE_MODE, True)
-eq('capital is the Rs50,000 asked for', bnf_config.STARTING_CAPITAL, 50_000)
+eq('capital is the Rs3.5L asked for (2026-12-02; was Rs50,000)', bnf_config.STARTING_CAPITAL, 350_000)
 eq('BANKNIFTY only', bnf_config.INSTRUMENT, 'BANKNIFTY')
 eq('lot size', bnf_config.LOT_SIZE, 30)
 
@@ -2569,6 +2576,57 @@ pX.r.premium.step = lambda now: (_ for _ in ()).throw(RuntimeError('boom'))
 pX.go('09:55')
 pX.go('10:35')
 ok('a failure inside the premium arm does not stop a real entry', pX.r.state['position'] is not None)
+
+# --- 8m4. conviction sizing, Rs3.5L book, no caps (2026-12-02) ---
+print('\n--- conviction sizing / no caps ---')
+cs = S.conviction_score(0.0, 0.0, 1.75, dict(pcr_z=-2.0, wall_dn_pct=1.5), -1, mk_cfg())
+eq('a perfect setup (on the level, zero-range coil, hot x1.75, pcr z -2 agrees with a PUT, wall 1.5% away) scores 1.0', cs['score'], 1.0)
+cs0 = S.conviction_score(0.15, 0.812, 1.0, dict(pcr_z=2.0, wall_dn_pct=0.0), -1, mk_cfg())
+eq('...and one that only just passes every gate (edge of the level, coil limit, regime 1.0x, pcr against, wall on top) scores 0',
+   cs0['score'], 0.0)
+cn = S.conviction_score(0.075, 0.406, None, None, 1, mk_cfg())
+eq('no PCR / no chain / no regime strength are neutral (0.5), not zero', (cn['parts']['pcr'], cn['parts']['regime'], cn['parts']['room']), (0.5, 0.5, 0.5))
+ok('every component is between 0 and 1',
+   all(0.0 <= v <= 1.0 for v in S.conviction_score(9.0, 9.0, 99.0, dict(pcr_z=-9.0, wall_up_pct=99.0), 1, mk_cfg())['parts'].values()))
+
+cC = mk_cfg(SIZING_MODE='conviction', STARTING_CAPITAL=350_000, MAX_DEPLOY_PCT=0.5, MAX_LOTS=4, DD_THROTTLE_ENABLED=False,
+            CONV_MAX_DEPLOY=1.0, MIN_LOTS=1)
+bsC = S.book_state([], cC)
+eq('the book starts at Rs3.5L', bsC['book'], 350_000)
+z = S.size_lots_conviction(400.0, bsC, 0.5, cC)             # one lot = 12,000
+eq('conviction 0.5 deploys half the book: floor(175,000 / 12,000) = 14 lots, beyond the old 4-lot cap', z['lots'], 14)
+eq('conviction 1.0 deploys all of it: 29 lots (29 x 12,000 = 348,000)', S.size_lots_conviction(400.0, bsC, 1.0, cC)['lots'], 29)
+eq('a conviction of 0.01 still takes one lot', S.size_lots_conviction(400.0, bsC, 0.01, cC)['lots'], 1)
+eq('a lot that costs more than the book is refused, not rounded to something affordable', S.size_lots_conviction(20000.0, bsC, 1.0, cC)['lots'], 0)
+ok('the sizing string states the risk at the stop', 'risk at the stop' in z['why'])
+eq('with the 25% stop, conviction 1.0 risks 25% of the book at the stop', round(29 * 12_000 * 0.25), 87_000)
+cK = mk_cfg(SIZING_MODE='conviction', CONV_MAX_DEPLOY=0.5, STARTING_CAPITAL=350_000)
+eq('CONV_MAX_DEPLOY caps the share of the book one trade may take', S.size_lots_conviction(400.0, S.book_state([], cK), 1.0, cK)['lots'], 14)
+
+# shipped config: no trade cap, no cooldown, no drawdown throttle
+eq('shipped: no daily trade cap, no cooldown, no throttle, conviction sizing',
+   (bnf_config.MAX_TRADES_PER_DAY >= 10 ** 6, bnf_config.COOLDOWN_BARS_AFTER_LOSS, bnf_config.DD_THROTTLE_ENABLED, bnf_config.SIZING_MODE),
+   (True, 0, False, 'conviction'))
+ok('shipped config validates', bnf_config.validate() == [])
+ok('validate() rejects an unknown sizing mode', any('SIZING_MODE' in x for x in validate_with(SIZING_MODE='yolo')))
+cShip = mk_cfg(MAX_TRADES_PER_DAY=bnf_config.MAX_TRADES_PER_DAY, COOLDOWN_BARS_AFTER_LOSS=0)
+bars_ = mk_session(DAY, base=55800.0, step=5.0, seed=3)
+ev_cap = S.evaluate_entry(dict(H=bars_['H'], L=bars_['L'], C=bars_['C'], V=bars_['V'], T=HHMM), 40,
+                          dict(pdh=55810.0, pdl=55000.0, hot=True, hot_ratio=1.5, vbase=np.full(75, np.nan), stale=False),
+                          dict(trades_today=57, open_positions=0, last_loss_bar=39), cShip)
+ok('a 58th trade of the day, one bar after a loss, is not stopped by capacity', ev_cap.gates['capacity'][0], ev_cap.gates['capacity'])
+
+# runner: the position is sized from the setup's conviction
+rv_ = Rig(flat_tape(55800), SIZING_MODE='conviction', STARTING_CAPITAL=350_000, MAX_TRADES_PER_DAY=10 ** 6,
+          COOLDOWN_BARS_AFTER_LOSS=0, DD_THROTTLE_ENABLED=False)
+rv_.go('09:55')
+rv_.go('10:35')
+pc_ = rv_.r.state['position']
+ok('RUNNER: a setup is entered', pc_ is not None)
+if pc_ is not None:
+    want = max(1, int((350_000 * min(pc_['conviction']['score'], 1.0)) // (pc_['entry_premium'] * 30)))
+    eq('RUNNER: lots = floor(book x conviction / cost of one lot), no cap', pc_['lots'], want)
+    ok('RUNNER: the conviction and its five parts are on the position', set(pc_['conviction']['parts']) == {'level', 'coil', 'regime', 'pcr', 'room'})
 
 # --- 8n. preflight ---
 rig = Rig(flat_tape(55800))

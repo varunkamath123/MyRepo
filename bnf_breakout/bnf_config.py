@@ -42,7 +42,7 @@ MIN_DAYS_TO_EXPIRY = 2
 PAPER_TRADE_MODE = True           # there is no live path; see module docstring
 
 # ── capital & sizing ────────────────────────────────────────────────────────
-STARTING_CAPITAL = 50_000         # user-specified
+STARTING_CAPITAL = 350_000        # Rs3.5L PAPER book from 2026-12-02 (owner's call; was Rs50,000). Paper only: this package has no order path.
 COMPOUND_ENABLED = True           # book = start + realised P&L (own trade log)
 COMPOUND_FLOOR_PCT = 0.25         # sizing book never below 25% of start
 RISK_PCT_OF_BOOK = 0.08           # rupee risk per trade = 8% of the book.
@@ -51,12 +51,30 @@ RISK_PCT_OF_BOOK = 0.08           # rupee risk per trade = 8% of the book.
                                   # grows. With Rs50k and one lot risking ~Rs2.9k
                                   # (premium ~390 x 30 x 25%), this is 1 lot until
                                   # the book reaches ~Rs73k, then 2.
-MAX_DEPLOY_PCT = 0.50             # premium outlay never above 50% of the book
-MAX_LOTS = 4                      # hard ceiling regardless of the book
+MAX_DEPLOY_PCT = 0.50             # RISK sizing only: premium outlay never above 50% of the book
+MAX_LOTS = 4                      # RISK sizing only (and the size the overnight/depth probes walk the book for).
+                                  # NOT applied under SIZING_MODE='conviction'.
 MIN_LOTS = 1                      # never silence the strategy by sizing to zero
-DD_THROTTLE_ENABLED = True        # risk falls as the book drops below its peak
+DD_THROTTLE_ENABLED = False       # OFF from 2026-12-02 (owner: no limits). Was True: risk fell as the book dropped below its peak
 DD_THROTTLE_FULL = 0.25           # full throttle at 25% drawdown ...
 DD_THROTTLE_MIN_MULT = 0.25       # ... down to a quarter of normal risk
+
+# -- conviction sizing (2026-12-02, owner's call: "no limits on lots, only conviction based trading") --
+# SIZING_MODE 'conviction': the lots are set by the setup's CONVICTION, not by a risk budget or a lot cap. The
+# only bound left is cash: premium outlay cannot exceed the free book (the paper P&L beyond that would be fiction).
+#   conviction = mean of five 0..1 components, each already logged on every decision (bnf_strategy.conviction_score):
+#     level    1 - distance_to_level / LEVEL_PROX_PCT      (right on the level = 1)
+#     coil     1 - compression_ratio / COIL_RATIO_MAX      (tighter than the gate = higher)
+#     regime   (previous-session vol / its median - 1) / 0.75   (hotter = higher)
+#     pcr      direction x pcr_z / 2                        (0.5 when there is no PCR)
+#     room     distance to the biggest OI wall ahead / OI_WALL_LOOKAHEAD_PCT   (1 when no wall in range)
+#   lots = floor(free book x min(conviction, CONV_MAX_DEPLOY) / cost of one lot), at least MIN_LOTS if one lot is affordable.
+# HONEST STATUS: none of these inputs has predicted P&L in this project (tight coil: 0 for 4; rv_iv as a continuous input
+# flips sign; conviction sizing was one of the four levers falsified in REBUILD_PLAN). Sizing up on a signal that carries
+# no information only multiplies the noise. It is logged on every trade and judged forward (EVALUATION.md, 2026-12-02).
+SIZING_MODE = 'conviction'        # 'conviction' | 'risk' (the old 8%-of-book budget with MAX_LOTS and the drawdown throttle)
+CONV_MAX_DEPLOY = 1.0             # a conviction of 1.0 may deploy the whole free book
+CONV_MIN_TO_TRADE = 0.0           # 0 = every setup that passes the gates is traded; raise it to trade only high conviction
 
 # ── when it may trade ───────────────────────────────────────────────────────
 BAR_MINUTES = 5
@@ -67,9 +85,9 @@ ENTRY_END = '13:45'               # BAR CLOSE time. ORIGIN: the last decision th
                                   # research tested (LAST_BAR=54). Matching the
                                   # tested window matters more than a preferred one.
 FORCE_CLOSE = '15:00'
-MAX_TRADES_PER_DAY = 2
-MAX_CONCURRENT_POSITIONS = 1
-COOLDOWN_BARS_AFTER_LOSS = 6      # no re-entry for 30 min after a loss.
+MAX_TRADES_PER_DAY = 10**6        # NO CAP from 2026-12-02 (owner's call). Was 2.
+MAX_CONCURRENT_POSITIONS = 1      # one position per UNDERLYING (the runner holds one); the stock engine holds one per name
+COOLDOWN_BARS_AFTER_LOSS = 0      # NO COOLDOWN from 2026-12-02 (owner's call). Was 6 (30 min after a loss).
                                   # GUESS: stops an immediate re-entry into the
                                   # same failed thesis.
 
@@ -309,6 +327,10 @@ def validate() -> list:
         p.append('MAX_LOTS < MIN_LOTS')
     if STARTING_CAPITAL <= 0:
         p.append('STARTING_CAPITAL must be positive')
+    if SIZING_MODE not in ('conviction', 'risk'):
+        p.append("SIZING_MODE must be 'conviction' or 'risk'")
+    if not (0 < CONV_MAX_DEPLOY <= 1.0) or not (0.0 <= CONV_MIN_TO_TRADE < 1.0):
+        p.append('CONV_MAX_DEPLOY must be in (0,1] and CONV_MIN_TO_TRADE in [0,1)')
     if API_MIN_GAP_SECONDS < 0.2:
         p.append('API_MIN_GAP_SECONDS would breach 5 requests/second')
     if CHAIN_RECORD_EVERY_MIN < 5:

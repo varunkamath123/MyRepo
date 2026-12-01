@@ -344,3 +344,28 @@ match our own 5-minute O/H/L exactly on 339 overlapping sessions (close differs 
 - Consequence for the premium arm: the primary pre-registered pair is expected to be near zero on real quotes. This is a PRIOR from a
   flat-vol proxy, not a result; the arm stays as pre-registered and the live data judges it. Open decision for the owner: add a wide-wing
   condor (~400 points) to the arm BEFORE its first entry and make it the primary.
+
+## Amendment 2026-12-02: Rs3.5L paper book, no trade/lot/cooldown caps, conviction sizing (owner's call)
+
+**What changed (paper only; this package still has no order path).** STARTING_CAPITAL Rs50,000 -> Rs350,000. MAX_TRADES_PER_DAY 2 -> uncapped,
+COOLDOWN_BARS_AFTER_LOSS 6 -> 0, the drawdown throttle OFF, the 4-lot ceiling and the 8%-of-book risk budget replaced by
+SIZING_MODE='conviction': lots = floor(free book x conviction / cost of one lot), at least one lot. The only bound left is cash.
+Conviction (0..1) is the mean of five components that every decision already carries: distance to the level, coil tightness, regime
+strength (previous-session vol / its median), PCR agreement, room to the nearest OI wall. Entry and exit rules are UNCHANGED; the
+same setups are traded, they are just sized differently and may now repeat within a day.
+
+**What it does to the evidence.**
+- The entry/exit logic is unchanged, so the closed-trade count toward the 30-trade verdict CONTINUES (it does not restart).
+- From 2026-12-02 trades carry different lots. The verdict statistic is therefore the premium return per trade (pnl_pct, size-neutral)
+  and the total in rupees is reported beside it, not the other way round. Trades before 2026-12-02 are 1 lot.
+- Conviction is a hypothesis, not an edge. Nothing it is built from has predicted P&L here (tight coil 0 for 4; rv_iv as a
+  continuous input flips sign; conviction sizing is one of the four levers falsified in REBUILD_PLAN). Sizing up on a signal with
+  no information multiplies variance, not return.
+
+**Pre-registered check of the conviction idea.** Every trade logs its score and parts. At >= 30 trades taken under conviction sizing,
+compute the Spearman correlation of conviction with pnl_pct (bootstrap 95% CI) and the mean pnl_pct of the top vs bottom half.
+If the CI includes 0 or is negative, conviction carries no information and the sizing returns to flat (SIZING_MODE='risk').
+Each component is judged the same way before any is reweighted; no reweighting before then.
+
+**Risk, stated once.** At conviction 0.5 on a Rs3.5L book a BANKNIFTY trade is ~14 lots (~Rs1.7L of premium); the 25% hard stop then
+risks ~Rs42k (12% of the book) on one trade, and three losers in a row cost about a third of it. This is the owner's explicit choice.

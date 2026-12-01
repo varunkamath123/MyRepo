@@ -99,6 +99,17 @@ def volume_baseline(prev_sessions: list, n_bars: int, cfg=cfg_default) -> np.nda
     return base
 
 
+def hot_ratio(prev_rvs: list, cfg=cfg_default):
+    """The most recent session's realised vol over the median of the window before it (the strength behind hot_regime)."""
+    if len(prev_rvs) < 21:
+        return None
+    window = prev_rvs[max(0, len(prev_rvs) - 1 - cfg.HOT_REGIME_WINDOW):-1]
+    if len(window) < 20:
+        return None
+    m = float(np.median(window))
+    return float(prev_rvs[-1] / m) if m > 0 else None
+
+
 def build_day_context(prev_sessions: list, n_bars: int = 75, cfg=cfg_default) -> dict:
     """Everything the day needs from history. prev_sessions are dicts with
     H, L, C, V arrays, oldest first, NOT including today."""
@@ -107,7 +118,7 @@ def build_day_context(prev_sessions: list, n_bars: int = 75, cfg=cfg_default) ->
     last = prev_sessions[-1]
     rvs = [session_rv(s['C']) for s in prev_sessions]
     return dict(pdh=float(np.max(last['H'])), pdl=float(np.min(last['L'])),
-                hot=hot_regime(rvs, cfg), vbase=volume_baseline(prev_sessions, n_bars, cfg))
+                hot=hot_regime(rvs, cfg), hot_ratio=hot_ratio(rvs, cfg), vbase=volume_baseline(prev_sessions, n_bars, cfg))
 
 
 # ── key levels ──────────────────────────────────────────────────────────────
@@ -212,6 +223,25 @@ def _oi_gate(oi, direction: int, cfg) -> tuple:
 
 
 
+def _clamp01(x: float) -> float:
+    return max(0.0, min(1.0, float(x)))
+
+
+def conviction_score(near_pct, cr, hot_ratio_, oi, direction: int, cfg=cfg_default) -> dict:
+    """How strongly the setup passes, from numbers every decision already carries. Pure. See bnf_config (conviction)."""
+    parts = {}
+    parts['level'] = _clamp01(1 - near_pct / cfg.LEVEL_PROX_PCT) if near_pct is not None and near_pct < 1e6 else 0.0
+    parts['coil'] = _clamp01(1 - cr / cfg.COIL_RATIO_MAX) if cr is not None else 0.0
+    parts['regime'] = _clamp01((hot_ratio_ - 1) / 0.75) if hot_ratio_ is not None else 0.5
+    z = (oi or {}).get('pcr_z')
+    parts['pcr'] = _clamp01(direction * z / 2.0) if z is not None else 0.5
+    wall = (oi or {}).get('wall_up_pct' if direction > 0 else 'wall_dn_pct')
+    look = getattr(cfg, 'OI_WALL_LOOKAHEAD_PCT', 1.5)
+    parts['room'] = _clamp01(wall / look) if wall is not None else (1.0 if oi else 0.5)
+    score = float(np.mean(list(parts.values())))
+    return dict(score=round(score, 4), parts={k: round(v, 4) for k, v in parts.items()})
+
+
 # ── entry ───────────────────────────────────────────────────────────────────
 @dataclass
 class EntryDecision:
@@ -219,6 +249,7 @@ class EntryDecision:
     direction: int = 0                       # +1 CALL, -1 PUT
     thesis: dict = field(default_factory=dict)
     gates: dict = field(default_factory=dict)  # name -> (passed, detail)
+    conviction: dict = field(default_factory=dict)  # {'score': 0..1, 'parts': {...}} (see conviction_score)
     oi_would_block: bool = False             # the OI gate failed but is in shadow mode (OI_GATE_BLOCKS False)
 
     def blocked_by(self) -> list:
@@ -314,15 +345,19 @@ def evaluate_entry(bars: dict, i: int, day: dict, state: dict, cfg=cfg_default) 
                     mode=cfg.DIRECTION, oi=state.get('oi'),
                     oi_would_block=oi_would_block, oi_detail=g['oi'][1])
 
+    conv = conviction_score(near, cr, day.get('hot_ratio'), state.get('oi'), direction, cfg)
     fails = [k for k, (ok, _) in g.items() if not ok]
+    if not fails and getattr(cfg, 'CONV_MIN_TO_TRADE', 0.0) > 0 and conv['score'] < cfg.CONV_MIN_TO_TRADE:
+        g['conviction'] = (False, f"{conv['score']:.2f} < {cfg.CONV_MIN_TO_TRADE}")
+        fails = ['conviction']
     if fails == ['oi']:
         # Everything else said "enter". Carry the would-be direction and thesis on the
         # refusal so the runner can log it, and the gate's effect can be measured later
         # (research/oi_gate_shadow.py) instead of being taken on faith.
-        return EntryDecision(False, direction, _thesis(), g, oi_would_block=oi_would_block)
+        return EntryDecision(False, direction, _thesis(), g, oi_would_block=oi_would_block, conviction=conv)
     if fails:
-        return EntryDecision(False, 0, {}, g)
-    return EntryDecision(True, direction, _thesis(), g, oi_would_block=oi_would_block)
+        return EntryDecision(False, 0, {}, g, conviction=conv)
+    return EntryDecision(True, direction, _thesis(), g, oi_would_block=oi_would_block, conviction=conv)
 
 
 # ── exits ───────────────────────────────────────────────────────────────────
@@ -462,6 +497,23 @@ def book_state(pnls: list, cfg=cfg_default) -> dict:
     if cfg.DD_THROTTLE_ENABLED:
         mult = min(1.0, max(cfg.DD_THROTTLE_MIN_MULT, 1.0 - dd / max(cfg.DD_THROTTLE_FULL, 1e-9)))
     return dict(book=book, peak=peak, drawdown=dd, risk_mult=mult)
+
+
+def size_lots_conviction(premium: float, bs: dict, conviction: float, cfg=cfg_default, free_cash: float | None = None) -> dict:
+    """Lots from conviction: floor(free book x min(conviction, CONV_MAX_DEPLOY) / cost of one lot); at least MIN_LOTS when one
+    lot is affordable. No lot cap, no risk budget, no drawdown throttle: the only bound is the cash in the book."""
+    if premium is None or premium <= 0:
+        return dict(lots=0, why='no premium')
+    one_cost = premium * cfg.LOT_SIZE
+    book = bs['book'] if free_cash is None else float(free_cash)
+    if one_cost > book:
+        return dict(lots=0, why=f'one lot costs {one_cost:,.0f} > free book {book:,.0f}', one_cost=one_cost)
+    frac = min(max(conviction, 0.0), cfg.CONV_MAX_DEPLOY)
+    lots = max(cfg.MIN_LOTS, int((book * frac) // one_cost))
+    lots = min(lots, int(book // one_cost))
+    return dict(lots=lots, one_cost=one_cost, one_risk=one_cost * cfg.HARD_STOP_PREMIUM_PCT, conviction=conviction,
+                why=f'book={book:,.0f} conviction={conviction:.2f} deploy={frac * 100:.0f}% -> {lots} lot(s) '
+                    f'of {one_cost:,.0f} (risk at the stop {lots * one_cost * cfg.HARD_STOP_PREMIUM_PCT:,.0f})')
 
 
 def size_lots(premium: float, bs: dict, cfg=cfg_default) -> dict:
