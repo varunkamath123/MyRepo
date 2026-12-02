@@ -99,7 +99,7 @@ def describe(name, trades, days, start):
     return r, curve
 
 
-def main(champ, chal, since='2026-12-02'):
+def main(champ, chal, since='2026-12-03'):
     days = sorted(set(sessions(champ, since)) | set(sessions(chal, since)))
     for d, why in sorted(EXCLUDE.items()):
         if d >= since:
@@ -168,5 +168,5 @@ def main(champ, chal, since='2026-12-02'):
 
 
 if __name__ == '__main__':
-    since = sys.argv[sys.argv.index('--since') + 1] if '--since' in sys.argv else '2026-12-02'
+    since = sys.argv[sys.argv.index('--since') + 1] if '--since' in sys.argv else '2026-12-03'
     main(sys.argv[1], sys.argv[2], since)

@@ -68,12 +68,18 @@ DD_THROTTLE_MIN_MULT = 0.25       # ... down to a quarter of normal risk
 #     regime   (previous-session vol / its median - 1) / 0.75   (hotter = higher)
 #     pcr      direction x pcr_z / 2                        (0.5 when there is no PCR)
 #     room     distance to the biggest OI wall ahead / OI_WALL_LOOKAHEAD_PCT   (1 when no wall in range)
-#   lots = floor(free book x min(conviction, CONV_MAX_DEPLOY) / cost of one lot), at least MIN_LOTS if one lot is affordable.
+#   per-trade budget = TOTAL book x CONV_SLICE_PCT x min(conviction, CONV_MAX_DEPLOY), never more than the free cash;
+#   lots = floor(budget / cost of one lot), at least MIN_LOTS if one lot fits in the free cash.
+#   (2026-12-02, owner agreed: it used to be a share of the FREE cash in arrival order; on the first day the first stock took
+#   58% of the book and 20 later setups were refused for lack of cash.) The stock engine also ranks each bar's setups by
+#   conviction before funding any, and leaves CONV_BNF_RESERVE_PCT of the book for BANKNIFTY.
 # HONEST STATUS: none of these inputs has predicted P&L in this project (tight coil: 0 for 4; rv_iv as a continuous input
 # flips sign; conviction sizing was one of the four levers falsified in REBUILD_PLAN). Sizing up on a signal that carries
 # no information only multiplies the noise. It is logged on every trade and judged forward (EVALUATION.md, 2026-12-02).
 SIZING_MODE = 'conviction'        # 'conviction' | 'risk' (the old 8%-of-book budget with MAX_LOTS and the drawdown throttle)
-CONV_MAX_DEPLOY = 1.0             # a conviction of 1.0 may deploy the whole free book
+CONV_MAX_DEPLOY = 1.0             # cap on the conviction used
+CONV_SLICE_PCT = 0.20             # a conviction of 1.0 puts 20% of the total book into one trade
+CONV_BNF_RESERVE_PCT = 0.20       # share of the book the stock engine may not use, so BANKNIFTY setups can be funded
 CONV_MIN_TO_TRADE = 0.0           # 0 = every setup that passes the gates is traded; raise it to trade only high conviction
 
 # ── when it may trade ───────────────────────────────────────────────────────
@@ -280,6 +286,7 @@ STOCKS_REF_DAILY_RANGE_PCT = 1.1  # BANKNIFTY median daily (high-low)/open, 2023
 STOCKS_SCALE_MIN = 0.7
 STOCKS_SCALE_MAX = 3.0
 STOCKS_MAX_SPREAD_PCT = 2.0       # skip an entry whose ATM option spread (ask-bid)/mid exceeds this; liquid names are ~0.5-1.5%
+STOCKS_ALLOCATE_BY_SEC = 100      # a bar's setups are ranked by conviction and funded once all are evaluated, or at this age
 STOCKS_MAX_CANDIDATES_PER_BAR = 15   # at most this many names get an intraday history request per bar (closest to a level first)
 STOCKS_PRESCREEN_SLACK_PCT = 0.05    # the quote prescreen is this much looser than LEVEL_PROX_PCT (x the stock's scale)
 STOCKS_API_DAILY_MAX = 1800       # requests the engine may spend a day (budget refuses non-essential ones beyond it)
@@ -420,6 +427,10 @@ def validate() -> list:
         p.append('STARTING_CAPITAL must be positive')
     if SIZING_MODE not in ('conviction', 'risk'):
         p.append("SIZING_MODE must be 'conviction' or 'risk'")
+    if not (0 < CONV_SLICE_PCT <= 1.0) or not (0 <= CONV_BNF_RESERVE_PCT < 1.0):
+        p.append('CONV_SLICE_PCT must be in (0,1] and CONV_BNF_RESERVE_PCT in [0,1)')
+    if STOCKS_ENABLED and not (30 <= STOCKS_ALLOCATE_BY_SEC <= 140):
+        p.append('STOCKS_ALLOCATE_BY_SEC must be 30..140 (a bar is only acted on for 150 s)')
     if not (0 < CONV_MAX_DEPLOY <= 1.0) or not (0.0 <= CONV_MIN_TO_TRADE < 1.0):
         p.append('CONV_MAX_DEPLOY must be in (0,1] and CONV_MIN_TO_TRADE in [0,1)')
     if API_MIN_GAP_SECONDS < 0.2:

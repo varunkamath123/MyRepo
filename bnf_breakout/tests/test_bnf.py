@@ -2601,14 +2601,17 @@ cC = mk_cfg(SIZING_MODE='conviction', STARTING_CAPITAL=350_000, MAX_DEPLOY_PCT=0
 bsC = S.book_state([], cC)
 eq('the book starts at Rs3.5L', bsC['book'], 350_000)
 z = S.size_lots_conviction(400.0, bsC, 0.5, cC)             # one lot = 12,000
-eq('conviction 0.5 deploys half the book: floor(175,000 / 12,000) = 14 lots, beyond the old 4-lot cap', z['lots'], 14)
-eq('conviction 1.0 deploys all of it: 29 lots (29 x 12,000 = 348,000)', S.size_lots_conviction(400.0, bsC, 1.0, cC)['lots'], 29)
+eq('conviction 0.5 puts 10% of the book in: floor(35,000 / 12,000) = 2 lots', z['lots'], 2)
+eq('conviction 1.0 puts the full 20% slice in: floor(70,000 / 12,000) = 5 lots, beyond the old 4-lot cap', S.size_lots_conviction(400.0, bsC, 1.0, cC)['lots'], 5)
+eq('the size does not depend on what is already deployed, only on conviction (free cash just caps it)',
+   (S.size_lots_conviction(400.0, bsC, 1.0, cC, free_cash=300_000)['lots'], S.size_lots_conviction(400.0, bsC, 1.0, cC, free_cash=30_000)['lots'],
+    S.size_lots_conviction(400.0, bsC, 1.0, cC, free_cash=11_000)['lots']), (5, 2, 0))
 eq('a conviction of 0.01 still takes one lot', S.size_lots_conviction(400.0, bsC, 0.01, cC)['lots'], 1)
 eq('a lot that costs more than the book is refused, not rounded to something affordable', S.size_lots_conviction(20000.0, bsC, 1.0, cC)['lots'], 0)
 ok('the sizing string states the risk at the stop', 'risk at the stop' in z['why'])
-eq('with the 25% stop, conviction 1.0 risks 25% of the book at the stop', round(29 * 12_000 * 0.25), 87_000)
+eq('with the 25% stop, a conviction-1.0 trade risks 4.3% of the book at the stop (5 x 12,000 x 25% = 15,000)', round(5 * 12_000 * 0.25), 15_000)
 cK = mk_cfg(SIZING_MODE='conviction', CONV_MAX_DEPLOY=0.5, STARTING_CAPITAL=350_000)
-eq('CONV_MAX_DEPLOY caps the share of the book one trade may take', S.size_lots_conviction(400.0, S.book_state([], cK), 1.0, cK)['lots'], 14)
+eq('CONV_MAX_DEPLOY caps the conviction used', S.size_lots_conviction(400.0, S.book_state([], cK), 1.0, cK)['lots'], 2)
 
 # shipped config: no trade cap, no cooldown, no drawdown throttle
 eq('shipped: no daily trade cap, no cooldown, no throttle, conviction sizing',
@@ -2631,8 +2634,8 @@ rv_.go('10:35')
 pc_ = rv_.r.state['position']
 ok('RUNNER: a setup is entered', pc_ is not None)
 if pc_ is not None:
-    want = max(1, int((350_000 * min(pc_['conviction']['score'], 1.0)) // (pc_['entry_premium'] * 30)))
-    eq('RUNNER: lots = floor(book x conviction / cost of one lot), no cap', pc_['lots'], want)
+    want = max(1, int((350_000 * 0.20 * min(pc_['conviction']['score'], 1.0)) // (pc_['entry_premium'] * 30)))
+    eq('RUNNER: lots = floor(book x slice x conviction / cost of one lot), no lot cap', pc_['lots'], want)
     ok('RUNNER: the conviction and its five parts are on the position', set(pc_['conviction']['parts']) == {'level', 'coil', 'regime', 'pcr', 'room'})
 
 # --- 8m5. NIFTY 100 stock-option engine ---
@@ -2781,7 +2784,10 @@ ok('each position has its own lot size, conviction with five parts, and the scal
    (pa['lot'], pb['lot']) == (100, 250) and set(pa['conviction']['parts']) == {'level', 'coil', 'regime', 'pcr', 'room'} and pa['scale_k'] == 2.0)
 cost_a, cost_b = pa['entry_premium'] * pa['lots'] * pa['lot'], pb['entry_premium'] * pb['lots'] * pb['lot']
 ok('lots follow conviction and the cash left: together they never deploy more than the book', cost_a + cost_b <= 350_000, (cost_a, cost_b))
-ok('...and the second sees less cash than the first', ('book=' in pa['sizing']) and float(pb['sizing'].split('book=')[1].split()[0].replace(',', '')) < float(pa['sizing'].split('book=')[1].split()[0].replace(',', '')))
+free_ = lambda p_: float(p_['sizing'].split('free=')[1].split()[0].replace(',', ''))
+ok('...both are sized from the same total book, the second only sees less free cash',
+   pa['sizing'].split()[0] == pb['sizing'].split()[0] and free_(pb) < free_(pa), (pa['sizing'], pb['sizing']))
+eq('...and BANKNIFTY\'s 20% is held back from the first stock trade', free_(pa), 280_000.0)
 eq('all stock requests so far are on the stock labels (budgeted, non-essential)', sorted(set(brS.budget.by_label) - {'stk_daily', 'stk_bars', 'stk_quote', 'stk_mark', 'quote'}), [])
 ok('open positions ask for a poll every STOCKS_POLL_SECONDS', engS.wake_secs(at('10:36', 0)) == 30.0)
 
@@ -3065,6 +3071,33 @@ for k in range(24):
 ok('stock positions are priced about every 30 s however often the engine is stepped (<= 5 marks in 2 minutes)',
    3 <= brM2.budget.by_label.get('stk_mark', 0) - m0 <= 5, brM2.budget.by_label.get('stk_mark', 0) - m0)
 ok('the shipped daily budget leaves room under the 5,000 plan', 4000 <= bnf_config.MAX_API_CALLS_PER_DAY <= 4500)
+
+# --- 8m9. funding by conviction, not by arrival ---
+print('\n--- allocation ---')
+fyA, brA, engA, outA, dirA, cfA = stk_rig()
+for hh, ss in (('09:10', 10), ('09:50', 5)):
+    go_(fyA, engA, hh, ss)
+engA.ctx['CCC']['hot_ratio'] = 2.0                         # CCC is the strongest setup, and last in the candidate order
+go_(fyA, engA, '10:35', 10)
+eq('all of a bar\'s setups are evaluated first, then funded HIGHEST CONVICTION first', list(engA.st['open'])[0], 'CCC')
+ok('...and CCC, with more conviction, gets the larger rupee budget',
+   engA.st['open']['CCC']['conviction']['score'] > engA.st['open']['AAA']['conviction']['score']
+   and float(engA.st['open']['CCC']['sizing'].split('budget=')[1].split()[0].replace(',', ''))
+   > float(engA.st['open']['AAA']['sizing'].split('budget=')[1].split()[0].replace(',', '')))
+ok('...no single stock trade takes more than the 20% slice',
+   all(p['lots'] * p['lot'] * p['entry_premium'] <= max(0.20 * 350_000, p['lot'] * p['entry_premium']) for p in engA.st['open'].values()))
+fyB3, brB3, engB3, outB3, dirB3, cfB3 = stk_rig(pnls=[-250_000.0])         # a book of 100k
+for n_ in ('AAA', 'BBB', 'CCC'):
+    fyB3.opt[f'NSE:{n_}26OCT1000CE'] = (199.0, 201.0)
+    fyB3.opt[f'NSE:{n_}26OCT1000PE'] = (199.0, 201.0)
+for hh, ss in (('09:10', 10), ('09:50', 5), ('10:35', 10)):
+    go_(fyB3, engB3, hh, ss)
+ref = [r for n, r in outB3 if n.startswith('bnf_stock_decisions') and str(r.get('skipped', '')).startswith('sized to zero')]
+ok('a setup refused for lack of cash records what is holding it (name, conviction, current P&L)',
+   len(ref) >= 1 and ref[0]['open_positions'] and set(ref[0]['open_positions'][0]) >= {'name', 'conviction', 'pnl_pct'}, ref[:1])
+ok('...and the stock engine leaves BANKNIFTY\'s reserve untouched',
+   sum(p['entry_premium'] * p['lots'] * p['lot'] for p in engB3.st['open'].values()) <= 80_000)
+ok('validate() rejects an allocation deadline outside the bar\'s life', any('ALLOCATE' in x for x in validate_with(STOCKS_ALLOCATE_BY_SEC=200)))
 
 # --- 8n. preflight ---
 rig = Rig(flat_tape(55800))

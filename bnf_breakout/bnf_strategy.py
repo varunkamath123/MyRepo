@@ -500,20 +500,24 @@ def book_state(pnls: list, cfg=cfg_default) -> dict:
 
 
 def size_lots_conviction(premium: float, bs: dict, conviction: float, cfg=cfg_default, free_cash: float | None = None) -> dict:
-    """Lots from conviction: floor(free book x min(conviction, CONV_MAX_DEPLOY) / cost of one lot); at least MIN_LOTS when one
-    lot is affordable. No lot cap, no risk budget, no drawdown throttle: the only bound is the cash in the book."""
+    """Lots from conviction. The budget is a share of the TOTAL book (bs['book']): book x CONV_SLICE_PCT x min(conviction,
+    CONV_MAX_DEPLOY), never more than the free cash; at least MIN_LOTS when one lot fits in the free cash. So the size of a trade
+    depends on its conviction, not on how many others arrived before it. No lot cap, no drawdown throttle."""
     if premium is None or premium <= 0:
         return dict(lots=0, why='no premium')
     one_cost = premium * cfg.LOT_SIZE
-    book = bs['book'] if free_cash is None else float(free_cash)
-    if one_cost > book:
-        return dict(lots=0, why=f'one lot costs {one_cost:,.0f} > free book {book:,.0f}', one_cost=one_cost)
+    book = float(bs['book'])
+    free = book if free_cash is None else float(free_cash)
+    if one_cost > free:
+        return dict(lots=0, why=f'one lot costs {one_cost:,.0f} > free cash {free:,.0f}', one_cost=one_cost)
     frac = min(max(conviction, 0.0), cfg.CONV_MAX_DEPLOY)
-    lots = max(cfg.MIN_LOTS, int((book * frac) // one_cost))
-    lots = min(lots, int(book // one_cost))
-    return dict(lots=lots, one_cost=one_cost, one_risk=one_cost * cfg.HARD_STOP_PREMIUM_PCT, conviction=conviction,
-                why=f'book={book:,.0f} conviction={conviction:.2f} deploy={frac * 100:.0f}% -> {lots} lot(s) '
-                    f'of {one_cost:,.0f} (risk at the stop {lots * one_cost * cfg.HARD_STOP_PREMIUM_PCT:,.0f})')
+    budget = min(book * cfg.CONV_SLICE_PCT * frac, free)
+    lots = max(cfg.MIN_LOTS, int(budget // one_cost))
+    lots = min(lots, int(free // one_cost))
+    return dict(lots=lots, one_cost=one_cost, one_risk=one_cost * cfg.HARD_STOP_PREMIUM_PCT, conviction=conviction, budget=budget,
+                why=f'book={book:,.0f} free={free:,.0f} conviction={conviction:.2f} slice={cfg.CONV_SLICE_PCT * 100:.0f}% '
+                    f'budget={budget:,.0f} -> {lots} lot(s) of {one_cost:,.0f} '
+                    f'(risk at the stop {lots * one_cost * cfg.HARD_STOP_PREMIUM_PCT:,.0f})')
 
 
 def size_lots(premium: float, bs: dict, cfg=cfg_default) -> dict:
