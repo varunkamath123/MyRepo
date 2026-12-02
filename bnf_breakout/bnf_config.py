@@ -42,7 +42,7 @@ MIN_DAYS_TO_EXPIRY = 2
 PAPER_TRADE_MODE = True           # there is no live path; see module docstring
 
 # ── capital & sizing ────────────────────────────────────────────────────────
-STARTING_CAPITAL = 50_000         # user-specified
+STARTING_CAPITAL = 350_000        # Rs3.5L PAPER book from 2026-12-02 (owner's call; was Rs50,000). Paper only: this package has no order path.
 COMPOUND_ENABLED = True           # book = start + realised P&L (own trade log)
 COMPOUND_FLOOR_PCT = 0.25         # sizing book never below 25% of start
 RISK_PCT_OF_BOOK = 0.08           # rupee risk per trade = 8% of the book.
@@ -51,12 +51,30 @@ RISK_PCT_OF_BOOK = 0.08           # rupee risk per trade = 8% of the book.
                                   # grows. With Rs50k and one lot risking ~Rs2.9k
                                   # (premium ~390 x 30 x 25%), this is 1 lot until
                                   # the book reaches ~Rs73k, then 2.
-MAX_DEPLOY_PCT = 0.50             # premium outlay never above 50% of the book
-MAX_LOTS = 4                      # hard ceiling regardless of the book
+MAX_DEPLOY_PCT = 0.50             # RISK sizing only: premium outlay never above 50% of the book
+MAX_LOTS = 4                      # RISK sizing only (and the size the overnight/depth probes walk the book for).
+                                  # NOT applied under SIZING_MODE='conviction'.
 MIN_LOTS = 1                      # never silence the strategy by sizing to zero
-DD_THROTTLE_ENABLED = True        # risk falls as the book drops below its peak
+DD_THROTTLE_ENABLED = False       # OFF from 2026-12-02 (owner: no limits). Was True: risk fell as the book dropped below its peak
 DD_THROTTLE_FULL = 0.25           # full throttle at 25% drawdown ...
 DD_THROTTLE_MIN_MULT = 0.25       # ... down to a quarter of normal risk
+
+# -- conviction sizing (2026-12-02, owner's call: "no limits on lots, only conviction based trading") --
+# SIZING_MODE 'conviction': the lots are set by the setup's CONVICTION, not by a risk budget or a lot cap. The
+# only bound left is cash: premium outlay cannot exceed the free book (the paper P&L beyond that would be fiction).
+#   conviction = mean of five 0..1 components, each already logged on every decision (bnf_strategy.conviction_score):
+#     level    1 - distance_to_level / LEVEL_PROX_PCT      (right on the level = 1)
+#     coil     1 - compression_ratio / COIL_RATIO_MAX      (tighter than the gate = higher)
+#     regime   (previous-session vol / its median - 1) / 0.75   (hotter = higher)
+#     pcr      direction x pcr_z / 2                        (0.5 when there is no PCR)
+#     room     distance to the biggest OI wall ahead / OI_WALL_LOOKAHEAD_PCT   (1 when no wall in range)
+#   lots = floor(free book x min(conviction, CONV_MAX_DEPLOY) / cost of one lot), at least MIN_LOTS if one lot is affordable.
+# HONEST STATUS: none of these inputs has predicted P&L in this project (tight coil: 0 for 4; rv_iv as a continuous input
+# flips sign; conviction sizing was one of the four levers falsified in REBUILD_PLAN). Sizing up on a signal that carries
+# no information only multiplies the noise. It is logged on every trade and judged forward (EVALUATION.md, 2026-12-02).
+SIZING_MODE = 'conviction'        # 'conviction' | 'risk' (the old 8%-of-book budget with MAX_LOTS and the drawdown throttle)
+CONV_MAX_DEPLOY = 1.0             # a conviction of 1.0 may deploy the whole free book
+CONV_MIN_TO_TRADE = 0.0           # 0 = every setup that passes the gates is traded; raise it to trade only high conviction
 
 # ── when it may trade ───────────────────────────────────────────────────────
 BAR_MINUTES = 5
@@ -67,9 +85,9 @@ ENTRY_END = '13:45'               # BAR CLOSE time. ORIGIN: the last decision th
                                   # research tested (LAST_BAR=54). Matching the
                                   # tested window matters more than a preferred one.
 FORCE_CLOSE = '15:00'
-MAX_TRADES_PER_DAY = 2
-MAX_CONCURRENT_POSITIONS = 1
-COOLDOWN_BARS_AFTER_LOSS = 6      # no re-entry for 30 min after a loss.
+MAX_TRADES_PER_DAY = 10**6        # NO CAP from 2026-12-02 (owner's call). Was 2.
+MAX_CONCURRENT_POSITIONS = 1      # one position per UNDERLYING (the runner holds one); the stock engine holds one per name
+COOLDOWN_BARS_AFTER_LOSS = 0      # NO COOLDOWN from 2026-12-02 (owner's call). Was 6 (30 min after a loss).
                                   # GUESS: stops an immediate re-entry into the
                                   # same failed thesis.
 
@@ -138,12 +156,12 @@ OI_PCR_Z_MIN = 0.0                # direction-signed PCR z must be >= this (CALL
 OI_WALL_CLEAR_PCT = 0.5           # the biggest wall toward the trade must be farther than this (% of spot)
 OI_WALL_LOOKAHEAD_PCT = 1.5       # walls are searched within this distance of spot
 OI_MAX_SNAPSHOT_AGE_MIN = 20      # a chain snapshot older than this is treated as missing
-SHADOW_STALE_ENABLED = True        # follow every trade the STALE rule closes as if it had stayed open (no orders,
+SHADOW_STALE_ENABLED = False       # follow every trade the STALE rule closes as if it had stayed open (no orders,
                                   # never touches the real position); the record is bnf_shadow_<date>.jsonl
 SHADOW_PROFIT_WAIT_ENABLED = True # a second shadow arm that follows EVERY entry: the stale / thesis-broken / trail rules
                                   # do not close it until it has been net profitable (replay: research/profit_wait_study.py)
 PROFIT_WAIT_MIN_NET_RS = 0.0      # 'profitable' = net P&L after round-trip costs above this, at a premium poll
-SHADOW_EARLY_ENTRY_ENABLED = True # a virtual copy of the strategy with the coil gate off (enters from 09:55, no compression needed)
+SHADOW_EARLY_ENTRY_ENABLED = False# a virtual copy of the strategy with the coil gate off (enters from 09:55, no compression needed)
 SHADOW_POLL_SECONDS = 60          # premium poll for a shadow (the real position polls every 20 s)
 
 # ── overnight carry shadow (2026-11-27, owner's request): is holding an option overnight worth anything? ──
@@ -167,7 +185,7 @@ VIX_SYMBOL = 'NSE:INDIAVIX-INDEX'
 # straddle / strangle / iron fly / iron condor (strikes sized from the ATM straddle) and marks every leg every
 # PREM_MARK_EVERY_MIN minutes to expiry, both sides, real bid/ask, exact costs. PRIMARY = iron condor SHORT held to
 # PREM_EXIT_TIME on expiry day. See bnf_premium.py and EVALUATION.md (amendment 2026-12-01).
-SHADOW_PREMIUM_ENABLED = True
+SHADOW_PREMIUM_ENABLED = False   # OFF 2026-12-02: the owner chose to stay with option BUYING (14-year proxy: capped condor ~0)
 PREM_INDEX_SYMBOL = 'NSE:NIFTY50-INDEX'
 PREM_LOT_SIZE = 65                # NIFTY lot since Jan 2026
 PREM_LOTS = 1
@@ -186,6 +204,90 @@ PREM_TP_FRAC = 0.5                # exploratory rule: take profit at +50% of the
 PREM_SL_FRAC = 1.0                # ... or stop at a loss equal to the credit (closing cost = 2 x credit)
 PREM_CHAIN_STRIKES = 25           # optionchain strikecount: +/- 25 strikes of 50 = +/- 1,250 points
 PREM_QUOTE_BATCH = 50             # Fyers quotes accepts up to 50 symbols per request
+
+# -- CHAMPION / CHALLENGER (2026-12-02, owner's call) ----------------------------------------------------------------
+# CHAMPION = this module's live config: Rs3.5L book, conviction sizing, no caps, the stock-option engine.
+# CHALLENGER = the immediate old strategy (as of commit 7231b37, 2026-12-01): the SAME entry and exit logic on the same market,
+# but Rs50,000 book, the 8%-of-book risk budget with a 4-lot ceiling and the drawdown throttle, 2 trades a day, a 30-minute
+# cooldown after a loss, BANKNIFTY only. It runs in the same process, in parallel, as a second Runner with its own state and
+# logs (<STATE_DIR>/challenger/), sharing the broker, the API budget, the option chain and the PCR history, and NONE of the
+# shadow arms. Both decide from identical data, so any difference in results is the sizing/caps (and the stock engine), not luck
+# of the draw. CHALLENGER_PIN freezes every entry/exit/sizing parameter at its 2026-12-01 value, so a later change to the champion's
+# rules does not silently change the challenger; to change the challenger on purpose, edit the pin and say why in EVALUATION.md.
+CHALLENGER_ENABLED = True
+CHALLENGER_STATE_SUBDIR = 'challenger'
+CHALLENGER_PIN = dict(
+    LEVELS=('PDH', 'PDL', 'ORH', 'ORL', 'DAYH', 'DAYL'),
+    LEVEL_PROX_PCT=0.15,
+    COIL_GATE_ENABLED=True,
+    COIL_BARS=6,
+    COIL_RATIO_MAX=0.812,
+    VOLUME_MODE='off',
+    VOL_REL_MIN=1.0,
+    VOL_REL_MAX_DRYUP=0.8,
+    VOL_BASELINE_SESSIONS=20,
+    REQUIRE_HOT_REGIME=True,
+    HOT_REGIME_WINDOW=60,
+    DIRECTION='toward',
+    OI_GATE_ENABLED=True,
+    OI_GATE_BLOCKS=True,
+    OI_USE_PCR=True,
+    OI_USE_WALLS=True,
+    OI_WALLS_BLOCKS=False,
+    OI_ON_MISSING='pass',
+    OI_PCR_Z_MIN=0.0,
+    OI_WALL_CLEAR_PCT=0.5,
+    OI_WALL_LOOKAHEAD_PCT=1.5,
+    OI_SKIP_ON_EXPIRY_DAY=True,
+    OI_PCR_HISTORY_SESSIONS=20,
+    OI_PCR_MIN_HISTORY=10,
+    OI_MAX_SNAPSHOT_AGE_MIN=20,
+    HARD_STOP_PREMIUM_PCT=0.25,
+    TARGET_PREMIUM_PCT=0.55,
+    THESIS_BREAK_BUFFER_PCT=0.05,
+    THESIS_CONFIRM_PCT=0.15,
+    THESIS_CONFIRM_BARS=6,
+    TRAIL_ARM_INDEX_PCT=0.3,
+    TRAIL_ATR_MULT=1.5,
+    ENTRY_START='09:55',
+    ENTRY_END='13:45',
+    FORCE_CLOSE='15:00',
+    MAX_CONCURRENT_POSITIONS=1,
+    MIN_DAYS_TO_EXPIRY=2,
+    COMPOUND_ENABLED=True,
+    COMPOUND_FLOOR_PCT=0.25,
+    RISK_PCT_OF_BOOK=0.08,
+    MAX_DEPLOY_PCT=0.5,
+    MAX_LOTS=4,
+    MIN_LOTS=1,
+    DD_THROTTLE_FULL=0.25,
+    DD_THROTTLE_MIN_MULT=0.25,
+)
+CHALLENGER_OVERRIDES = dict(
+    STARTING_CAPITAL=50_000, SIZING_MODE='risk', MAX_TRADES_PER_DAY=2, COOLDOWN_BARS_AFTER_LOSS=6, DD_THROTTLE_ENABLED=True,
+    STOCKS_ENABLED=False, SHADOW_STALE_ENABLED=False, SHADOW_PROFIT_WAIT_ENABLED=False, SHADOW_EARLY_ENTRY_ENABLED=False,
+    SHADOW_OVERNIGHT_ENABLED=False, SHADOW_PREMIUM_ENABLED=False, CHALLENGER_ENABLED=False)
+
+# -- NIFTY 100 stock-option engine (2026-12-02, owner's call: "open trades into NIFTY 100 option trading too") --
+# The SAME strategy (coil at a level, break toward it, same exits) on the monthly options of the NIFTY 100 stocks that have
+# them (96 of 100), as PAPER trades in their own log (bnf_stock_trades_<date>.jsonl), sharing the BANKNIFTY book and the
+# conviction sizing. One position per name, any number of names at once, bounded by cash only. See bnf_stocks.py.
+# What is NOT the same: no OI/PCR gate (no per-stock chain history), no volume gate, and the spot-% thresholds are scaled by
+# each stock's own daily range relative to BANKNIFTY's (STOCKS_REF_DAILY_RANGE_PCT), because they were calibrated on BANKNIFTY.
+STOCKS_ENABLED = True
+STOCKS_UNIVERSE_FILE = 'nifty100_universe.json'
+STOCKS_REF_DAILY_RANGE_PCT = 1.1  # BANKNIFTY median daily (high-low)/open, 2023-26 (long_history_review.py: 0.94-1.17 by year)
+STOCKS_SCALE_MIN = 0.7
+STOCKS_SCALE_MAX = 3.0
+STOCKS_MAX_SPREAD_PCT = 2.0       # skip an entry whose ATM option spread (ask-bid)/mid exceeds this; liquid names are ~0.5-1.5%
+STOCKS_MAX_CANDIDATES_PER_BAR = 15   # at most this many names get an intraday history request per bar (closest to a level first)
+STOCKS_PRESCREEN_SLACK_PCT = 0.05    # the quote prescreen is this much looser than LEVEL_PROX_PCT (x the stock's scale)
+STOCKS_API_DAILY_MAX = 1800       # requests the engine may spend a day (budget refuses non-essential ones beyond it)
+STOCKS_POLL_SECONDS = 30          # premium poll for open stock positions (one batched request for all of them)
+STOCKS_STEP_SOFT_SECONDS = 6      # one engine step never works longer than this, so BANKNIFTY's loop is never starved
+STOCKS_CTX_DAYS = 100             # calendar days of daily candles read for PDH/PDL and the regime
+STOCKS_MIN_PRIOR_SESSIONS = 25
+STOCKS_OR_FETCH_AT = '09:50'      # opening range (first 6 bars) is read once per name after this time
 OI_SOURCE = 'fyers'             # 'fyers' | 'nse'. Where the GATE reads its chain from. 'fyers' = the broker's option
                                   # chain for the series the bot actually TRADES (the next monthly on the nearest
                                   # series' expiry day), ~77 calls/day. 'nse' = NSE's public page, which only ever
@@ -258,6 +360,12 @@ EXIT_POLL_SECONDS = 20
 MAX_API_CALLS_PER_DAY = 3000      # 60% of the plan; entries stop scanning past
                                   # this, exits NEVER stop
 API_MIN_GAP_SECONDS = 0.35        # stays under 5 requests/second
+# FOUND 2026-12-02: the Standard plan ALSO allows only 50 requests/MINUTE ('You've reached the Standard plan limit of 50
+# requests/minute', returned with code -360, the same code as the daily cap, which this bot used to answer with a 30-minute
+# freeze of EVERY call, exits included). These keep the whole process under it, with headroom:
+API_MAX_PER_MINUTE = 44           # no call of any kind beyond this many in any rolling 60 s
+API_OPTIONAL_PER_MINUTE = 34      # non-essential calls stop here, leaving 10 for exits and pricing
+STOCKS_PER_MINUTE = 18            # the stock engine's optional calls stop here, leaving 16 for BANKNIFTY and the other arms
 RATE_LIMIT_BACKOFF_SECONDS = 1800 # on a daily-cap error, wait half an hour
 
 # ── option-chain recorder: LOGGING ONLY (bnf_chain.py) ───────────────────────
@@ -309,6 +417,10 @@ def validate() -> list:
         p.append('MAX_LOTS < MIN_LOTS')
     if STARTING_CAPITAL <= 0:
         p.append('STARTING_CAPITAL must be positive')
+    if SIZING_MODE not in ('conviction', 'risk'):
+        p.append("SIZING_MODE must be 'conviction' or 'risk'")
+    if not (0 < CONV_MAX_DEPLOY <= 1.0) or not (0.0 <= CONV_MIN_TO_TRADE < 1.0):
+        p.append('CONV_MAX_DEPLOY must be in (0,1] and CONV_MIN_TO_TRADE in [0,1)')
     if API_MIN_GAP_SECONDS < 0.2:
         p.append('API_MIN_GAP_SECONDS would breach 5 requests/second')
     if CHAIN_RECORD_EVERY_MIN < 5:
@@ -339,6 +451,15 @@ def validate() -> list:
             p.append('PREM_TP_FRAC must be in (0,1) and PREM_SL_FRAC positive')
         if not (3 <= PREM_QUOTE_BATCH <= 50):
             p.append('PREM_QUOTE_BATCH must be 3..50 (Fyers limit)')
+    if STOCKS_ENABLED:
+        if not (0 < STOCKS_SCALE_MIN <= 1.0 <= STOCKS_SCALE_MAX):
+            p.append('STOCKS_SCALE_MIN must be <= 1 <= STOCKS_SCALE_MAX')
+        if STOCKS_MAX_SPREAD_PCT <= 0 or STOCKS_MAX_CANDIDATES_PER_BAR < 1 or STOCKS_STEP_SOFT_SECONDS < 1:
+            p.append('STOCKS_MAX_SPREAD_PCT, STOCKS_MAX_CANDIDATES_PER_BAR and STOCKS_STEP_SOFT_SECONDS must be positive')
+        if not (STOCKS_PER_MINUTE < API_OPTIONAL_PER_MINUTE < API_MAX_PER_MINUTE <= 48):
+            p.append('need STOCKS_PER_MINUTE < API_OPTIONAL_PER_MINUTE < API_MAX_PER_MINUTE <= 48 (the plan allows 50/minute)')
+        if STOCKS_POLL_SECONDS < 10:
+            p.append('STOCKS_POLL_SECONDS under 10 would hammer the API')
     if OI_GATE_ENABLED and not (OI_USE_PCR or OI_USE_WALLS):
         p.append('OI_GATE_ENABLED with neither OI_USE_PCR nor OI_USE_WALLS gates nothing')
     if PAPER_TRADE_MODE is not True:

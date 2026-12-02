@@ -31,6 +31,7 @@ import logging.handlers     # at MODULE level: inside a function it rebinds `log
 import os
 import sys
 import time
+import types
 from datetime import date, datetime, timedelta
 
 import numpy as np
@@ -41,6 +42,7 @@ import bnf_config as cfg
 import bnf_data
 import bnf_overnight
 import bnf_premium
+import bnf_stocks
 import bnf_shadow
 import bnf_strategy as S
 
@@ -73,8 +75,9 @@ def _atomic_write(path: str, obj) -> None:
 class Runner:
     def __init__(self, broker, c=cfg, clock=None, sleep=time.sleep, history=None,
                  state_dir=None, log_dir=None, logger=None, is_holiday=None,
-                 reload_client=None, chain=None, pcr_hist=None, chain_log=None, shadow=None, shadow_pw=None, shadow_early=None, overnight=None, premium=None):
+                 reload_client=None, chain=None, pcr_hist=None, chain_log=None, shadow=None, shadow_pw=None, shadow_early=None, overnight=None, premium=None, stocks=None, drive_recorders=True):
         self.b, self.c, self.sleep = broker, c, sleep
+        self.drive_recorders = drive_recorders      # False for the challenger: only the champion triggers the shared recorders
         self.clock = clock or (lambda: datetime.now(IST))
         self.state_dir = state_dir or c.STATE_DIR
         self.log_dir = log_dir or os.path.join(self.state_dir, 'logs')
@@ -110,6 +113,10 @@ class Runner:
             bnf_premium.PremiumShadow(broker, c, self.state_dir, self.log_dir, append=self._append,
                                       logger=self.log)
             if getattr(c, 'SHADOW_PREMIUM_ENABLED', False) and broker is not None else None)
+        self.stocks = stocks if stocks is not None else (
+            bnf_stocks.StockOptions(broker, c, self.state_dir, self.log_dir, append=self._append, logger=self.log,
+                                    pnls_fn=self._trade_pnls, deployed_fn=self._deployed_premium)
+            if getattr(c, 'STOCKS_ENABLED', False) and broker is not None else None)
         self.ctx = None
         self.day = None
         self.state = None
@@ -150,6 +157,11 @@ class Runner:
         os.makedirs(self.log_dir, exist_ok=True)
         with open(os.path.join(self.log_dir, name), 'a', encoding='utf-8') as fh:
             fh.write(json.dumps(_jsonable(rec)) + '\n')
+
+    def _deployed_premium(self) -> float:
+        """Premium the BANKNIFTY position has open right now (the stock engine's free cash excludes it)."""
+        p = (self.state or {}).get('position')
+        return float(p['entry_premium'] * p['lots'] * self.c.LOT_SIZE) if p else 0.0
 
     def _trade_pnls(self) -> list:
         out = []
@@ -297,7 +309,7 @@ class Runner:
             secs = self._step(now)
             if any(a is not None and a.active() for a in (self.shadow, self.shadow_pw, self.shadow_early)):
                 secs = min(secs, float(self.c.SHADOW_POLL_SECONDS))      # wake in time to poll a shadow
-            for arm in (self.overnight, self.premium):
+            for arm in (self.overnight, self.premium, self.stocks):
                 if arm is not None:
                     hint = arm.wake_secs(now)                           # wake in time for a due sample / mark
                     if hint is not None:
@@ -318,7 +330,7 @@ class Runner:
         # Recorders that do not use the Fyers client (NSE's public page) start here, whether or not a
         # client exists. Each starts a background fetch if this slot is unrecorded and returns at once,
         # so none can delay the loop below.
-        for rec in (self.chain, self.chain_log):
+        for rec in ((self.chain, self.chain_log) if self.drive_recorders else ()):
             if rec is not None and not getattr(rec, 'needs_client', False):
                 try:
                     rec.trigger(now, self._last_spot)
@@ -328,7 +340,7 @@ class Runner:
         if not self._ensure_client(now, day):
             return 120.0
 
-        if self.chain is not None and getattr(self.chain, 'needs_client', False):
+        if self.drive_recorders and self.chain is not None and getattr(self.chain, 'needs_client', False):
             try:
                 self.chain.trigger(now, self._last_spot)     # the Fyers chain: needs the client built just above
             except Exception:
@@ -354,6 +366,11 @@ class Runner:
                 self.premium.step(now)
             except Exception as e:
                 self.log.warning(f'[PREM] step failed: {e}')
+        if self.stocks is not None:
+            try:
+                self.stocks.step(now)
+            except Exception as e:
+                self.log.warning(f'[STK] step failed: {e}')
         return secs
 
     def _ensure_client(self, now: datetime, day: str) -> bool:
@@ -411,7 +428,7 @@ class Runner:
             last_loss_bar=self.state.get('last_loss_bar'), oi=oi), self.c)
         rec = dict(
             ts=now.isoformat(timespec='seconds'), bar=i, t=T[i], close=float(bars['C'][i]),
-            enter=d.enter, blocked_by=d.blocked_by(),
+            enter=d.enter, blocked_by=d.blocked_by(), conviction=(d.conviction or {}).get('score'),
             gates={k: [bool(ok), det] for k, (ok, det) in d.gates.items()}, oi=oi,
             oi_would_block=bool(d.oi_would_block))
         if not d.enter and d.thesis:
@@ -456,7 +473,12 @@ class Runner:
         q = res['quote']
         fill = self._buy_fill(q)
         bs = S.book_state(self._trade_pnls(), self.c)
-        sz = S.size_lots(fill, bs, self.c)
+        if getattr(self.c, 'SIZING_MODE', 'risk') == 'conviction':
+            x_pnl, x_dep = self.stocks.book_extra() if self.stocks is not None else (0.0, 0.0)
+            bs = dict(bs, book=bs['book'] + x_pnl)            # one book: the stock engine's closed P&L counts, its open premium is not free
+            sz = S.size_lots_conviction(fill, bs, (d.conviction or {}).get('score', 0.0), self.c, free_cash=bs['book'] - x_dep)
+        else:
+            sz = S.size_lots(fill, bs, self.c)
         if sz['lots'] < 1:
             self.log.warning(f"[ENTRY] skipped: {sz['why']}")
             self._append(f'bnf_decisions_{self.day}.jsonl', dict(
@@ -465,7 +487,7 @@ class Runner:
         pos = S.new_position(d, fill, sz['lots'])
         pos.update(symbol=res['symbol'], strike=res['strike'], expiry=str(res['expiry']),
                    opt='CE' if d.direction > 0 else 'PE', entry_time=now.isoformat(timespec='seconds'),
-                   entry_quote=q, sizing=sz['why'], book_before=bs['book'],
+                   entry_quote=q, sizing=sz['why'], book_before=bs['book'], conviction=d.conviction,
                    entry_gates={k: [bool(ok), det] for k, (ok, det) in d.gates.items()},
                    prem_best=0.0, prem_worst=0.0, polls=0)
         self.state['position'] = pos
@@ -556,7 +578,7 @@ class Runner:
             max_pnl_pct=round(pos['prem_best'] * 100, 2), min_pnl_pct=round(pos['prem_worst'] * 100, 2),
             index_best_fav=round(pos['best_fav'], 3), index_worst_adv=round(pos['worst_adv'], 3),
             gross=round(gross, 2), costs=round(cost, 2), pnl_net=round(net, 2),
-            thesis=pos['thesis'], entry_gates=pos.get('entry_gates'), sizing=pos.get('sizing'),
+            thesis=pos['thesis'], entry_gates=pos.get('entry_gates'), sizing=pos.get('sizing'), conviction=pos.get('conviction'),
             book_before=pos.get('book_before'), polls=pos['polls'],
             api_calls_today=getattr(getattr(self.b, 'budget', None), 'calls', None))
         self._append(f'bnf_trades_{self.day}.jsonl', rec)
@@ -593,9 +615,36 @@ class Runner:
                 shadow_early=(self.shadow_early.status() if self.shadow_early is not None else None),
                 shadow_overnight=(self.overnight.status() if self.overnight is not None else None),
                 shadow_premium=(self.premium.status() if self.premium is not None else None),
+                stocks=(self.stocks.status() if self.stocks is not None else None),
                 api_by_label=getattr(bb, 'by_label', None)))
         except Exception:
             pass
+
+
+def challenger_cfg(base=cfg):
+    """The immediate old strategy as a config: the champion's module with every parameter in CHALLENGER_PIN frozen at its
+    2026-12-01 value and CHALLENGER_OVERRIDES applied (Rs50k book, risk sizing, 2 trades a day, cooldown, no extras)."""
+    ns = types.SimpleNamespace(**{k: getattr(base, k) for k in dir(base) if k.isupper()})
+    ns.validate = lambda: []
+    for k, v in base.CHALLENGER_PIN.items():
+        setattr(ns, k, v)
+    for k, v in base.CHALLENGER_OVERRIDES.items():
+        setattr(ns, k, v)
+    return ns
+
+
+class _Tag(logging.LoggerAdapter):
+    def process(self, msg, kwargs):
+        return f'[CHALLENGER] {msg}', kwargs
+
+
+def build_challenger(broker, log, chain=None, pcr_hist=None, reload_client=None, state_dir=None, base=cfg):
+    """A second Runner running the challenger config in its own state dir. Shares the broker (budget, rate window), the option
+    chain and the PCR history with the champion; never triggers the recorders; has no shadow arms and no stock engine."""
+    sd = state_dir or os.path.join(base.STATE_DIR, base.CHALLENGER_STATE_SUBDIR)
+    os.makedirs(os.path.join(sd, 'logs'), exist_ok=True)
+    return Runner(broker, challenger_cfg(base), state_dir=sd, logger=_Tag(log, {}), reload_client=reload_client, chain=chain,
+                  pcr_hist=pcr_hist, chain_log=None, drive_recorders=False)
 
 
 def _setup_logging(log_dir: str):
@@ -647,7 +696,9 @@ def main(argv: list) -> int:
         log.warning(f'[AUTH] no usable token yet ({e}); will retry when the market opens')
         fyers = None
     today = datetime.now(IST).strftime('%Y-%m-%d')
-    budget = bnf_broker.ApiBudget(state_dir, cfg.MAX_API_CALLS_PER_DAY, cfg.API_MIN_GAP_SECONDS, today)
+    budget = bnf_broker.ApiBudget(state_dir, cfg.MAX_API_CALLS_PER_DAY, cfg.API_MIN_GAP_SECONDS, today,
+                                  per_minute=cfg.API_MAX_PER_MINUTE, optional_per_minute=cfg.API_OPTIONAL_PER_MINUTE,
+                                  stocks_per_minute=cfg.STOCKS_PER_MINUTE)
     broker = bnf_broker.Broker(fyers, budget, log)
     logs = os.path.join(state_dir, 'logs')
     nse = bnf_chain.ChainRecorder(logs, logger=log) if cfg.CHAIN_RECORD_ENABLED else None
@@ -663,6 +714,15 @@ def main(argv: list) -> int:
     runner = Runner(broker, logger=log, reload_client=bnf_broker.make_client,
                     chain=chain, pcr_hist=pcr_hist, chain_log=chain_log)
 
+    challenger = None
+    if cfg.CHALLENGER_ENABLED:
+        try:
+            challenger = build_challenger(broker, log, chain=chain, pcr_hist=pcr_hist, reload_client=bnf_broker.make_client)
+            log.info(f'[CHALLENGER] enabled: Rs{challenger.c.STARTING_CAPITAL:,} book, {challenger.c.SIZING_MODE} sizing, '
+                     f'{challenger.c.MAX_TRADES_PER_DAY} trades a day, state in {challenger.state_dir}')
+        except Exception:
+            log.exception('[CHALLENGER] could not start; the champion runs alone')
+
     checks = runner.preflight()
     for name, ok, detail in checks:
         (log.info if ok else log.error)(f"[PREFLIGHT] {'OK  ' if ok else 'FAIL'} {name}: {detail}")
@@ -677,6 +737,11 @@ def main(argv: list) -> int:
         except Exception:
             log.exception('[LOOP] unhandled error')
             secs = 30.0
+        if challenger is not None:
+            try:
+                secs = min(secs, challenger.step())
+            except Exception:
+                log.exception('[CHALLENGER] unhandled error (the champion is unaffected)')
         time.sleep(max(secs, 1.0))
 
 

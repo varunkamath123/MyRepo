@@ -324,3 +324,110 @@ better on entries where the GARCH(1,1) 21-day forecast (computed afterwards from
 garch_vrp_study.py) is at least 2 points below India VIX at entry? Judged only when the primary is evaluable, only if each group
 has >= 20 entries over >= 6 expiries, by the same block-bootstrap CI on the DIFFERENCE of means plus both halves. It can only
 ever modulate size inside a passing primary; it cannot rescue a failing one.
+
+### Result 2026-12-01: 14-year review of the strategy's premises (research/long_history_review.py; Yahoo daily OHLC 2012-2026, India VIX)
+Data note: Fyers serves 5-minute history only back to ~Jan 2025 (older ranges: 'Invalid input'), so the live RULES (coil at a level,
+5-minute exits) can only be replayed on ~22 months. 14 years of DAILY bars can test the premises they stand on. Yahoo daily bars
+match our own 5-minute O/H/L exactly on 339 overlapping sessions (close differs by a median 0.04%: NSE's closing average).
+- **Hot-regime gate is real.** Next-session range after a hot session is +21% (1.75% vs 1.45%, CI of the difference +0.23..+0.37), +13% in
+  2012-19 and +30% in 2019-26, hot > cold in 15 of 15 years. The gate has a basis beyond the last two years.
+- **The buyer's vol tax is permanent.** Realised |move| / VIX-implied move = 0.82 (CI 0.80-0.84); every year 2012-2026 is below 1
+  (range 0.70-0.94; 2026 is the best at 0.94); after a hot session 0.86 (0.90 in 2019-26), after a cold one 0.79. 5-session realised vol
+  is below VIX by 1.4-5.2 points in every year and every VIX quartile; the buyer was ahead on only 19-23% of days. The gate narrows
+  the tax; it does not remove it.
+- **The seller's edge is in the UNCAPPED structures, and the cap removes most of it.** NIFTY 5-session structures at the straddle's
+  implied move, Black-Scholes at flat VIX (proxy credit 0.26% of spot vs 0.23% on the live arm's first real probe), 727 weekly entries,
+  net of 0.01% of spot per leg: naked straddle +0.128%/wk (CI +0.024..+0.229, both halves positive) but worst week -9.1%, worst 10
+  weeks -53% of spot vs +93% earned in total, drawdown -22% of spot; naked strangle +0.094%/wk, worst -8.3%; iron fly -0.006%; iron
+  condor with 200-point wings (the live arm's primary geometry) +0.004%/wk, CI -0.020..+0.026, 21% of weeks at max loss, i.e. about
+  zero; condor with 1.5% wings +0.036%/wk, CI -0.003..+0.074 (the best capped structure, both halves positive).
+- Consequence for the premium arm: the primary pre-registered pair is expected to be near zero on real quotes. This is a PRIOR from a
+  flat-vol proxy, not a result; the arm stays as pre-registered and the live data judges it. Open decision for the owner: add a wide-wing
+  condor (~400 points) to the arm BEFORE its first entry and make it the primary.
+
+## Amendment 2026-12-02: Rs3.5L paper book, no trade/lot/cooldown caps, conviction sizing (owner's call)
+
+**What changed (paper only; this package still has no order path).** STARTING_CAPITAL Rs50,000 -> Rs350,000. MAX_TRADES_PER_DAY 2 -> uncapped,
+COOLDOWN_BARS_AFTER_LOSS 6 -> 0, the drawdown throttle OFF, the 4-lot ceiling and the 8%-of-book risk budget replaced by
+SIZING_MODE='conviction': lots = floor(free book x conviction / cost of one lot), at least one lot. The only bound left is cash.
+Conviction (0..1) is the mean of five components that every decision already carries: distance to the level, coil tightness, regime
+strength (previous-session vol / its median), PCR agreement, room to the nearest OI wall. Entry and exit rules are UNCHANGED; the
+same setups are traded, they are just sized differently and may now repeat within a day.
+
+**What it does to the evidence.**
+- The entry/exit logic is unchanged, so the closed-trade count toward the 30-trade verdict CONTINUES (it does not restart).
+- From 2026-12-02 trades carry different lots. The verdict statistic is therefore the premium return per trade (pnl_pct, size-neutral)
+  and the total in rupees is reported beside it, not the other way round. Trades before 2026-12-02 are 1 lot.
+- Conviction is a hypothesis, not an edge. Nothing it is built from has predicted P&L here (tight coil 0 for 4; rv_iv as a
+  continuous input flips sign; conviction sizing is one of the four levers falsified in REBUILD_PLAN). Sizing up on a signal with
+  no information multiplies variance, not return.
+
+**Pre-registered check of the conviction idea.** Every trade logs its score and parts. At >= 30 trades taken under conviction sizing,
+compute the Spearman correlation of conviction with pnl_pct (bootstrap 95% CI) and the mean pnl_pct of the top vs bottom half.
+If the CI includes 0 or is negative, conviction carries no information and the sizing returns to flat (SIZING_MODE='risk').
+Each component is judged the same way before any is reweighted; no reweighting before then.
+
+**Risk, stated once.** At conviction 0.5 on a Rs3.5L book a BANKNIFTY trade is ~14 lots (~Rs1.7L of premium); the 25% hard stop then
+risks ~Rs42k (12% of the book) on one trade, and three losers in a row cost about a third of it. This is the owner's explicit choice.
+
+## Amendment 2026-12-02 (b): NIFTY 100 stock-option engine (owner's call: "open trades into NIFTY 100 option trading too")
+
+**What.** `bnf_stocks.py` runs the SAME strategy code (bnf_strategy: gates, thesis exits, trail, conviction sizing) on the monthly
+options of the 96 NIFTY 100 stocks that have them, as PAPER trades in their own log (`bnf_stock_trades_<date>.jsonl`; decisions and
+skips in `bnf_stock_decisions_<date>.jsonl`). Fills: buy at the real ask, sell at the real bid, exact costs per stock lot size.
+One position per name, any number of names at once, no trade/lot caps; bounded by cash only, in ONE book shared with BANKNIFTY
+(start Rs3.5L + every closed P&L of both, minus premium open in either).
+
+**What is different from BANKNIFTY, each an untested assumption.** No OI/PCR gate and no volume gate (no per-stock chain history), so
+conviction's pcr/room parts sit at a neutral 0.5 and stock conviction tops out near 0.6-0.7. The BANKNIFTY-calibrated spot-% thresholds
+(level proximity 0.15%, thesis buffer 0.05%, confirm 0.15%, trail arm 0.30%) are multiplied by k = the stock's own median daily range /
+1.1% (BANKNIFTY's), clamped 0.7-3.0; measured k on 24 names is about 1.5-2.8 (median ~1.9), so most thresholds roughly double. Entries
+whose ATM option spread exceeds 2.0% of mid are skipped and logged: at the 2026-12-01 close the median ATM spread over the 96 names was
+2.0% (calls) / 2.8% (puts); only 28 names had both sides within 2%. That spread is a round-trip cost the index options do not have.
+
+**Evidence status.** None. The rules were derived on BANKNIFTY; nothing here shows they work on single stocks, whose option premiums
+are priced off idiosyncratic and event risk the index does not carry. The 14-year review (long_history_review.py) found the buyer's
+vol tax on NIFTY is permanent (realised/implied 0.82); no equivalent measurement exists for stock options.
+
+**Pre-registered review.** Stock trades are a SEPARATE sample from the BANKNIFTY verdict (their own log, never mixed into it). Judged
+at >= 60 closed stock trades: mean pnl_pct per trade with a bootstrap 95% CI, both halves, and the same for the 20 most-traded names
+vs the rest. Below 60 it is descriptive. Because trades are many and correlated within a day (same market move), the CI resamples
+whole DAYS. Conviction is checked the same way as for BANKNIFTY (Spearman with pnl_pct).
+
+**Found while building it: the Fyers Standard plan also limits 50 requests per MINUTE.** The reply carries code -360, the same code as
+the daily cap, and this bot answered every -360 with a 30-minute freeze of ALL calls, exits included. Fixed: a rolling 60-second window
+in the budget (everything <= 44, optional calls <= 34, the stock engine <= 18, so BANKNIFTY and the other arms always have room), and a
+back-off chosen from the message (minute: 62 s, second: 3 s, day: 30 min). Until now no workload came near 50 a minute; 96 stocks would
+have.
+
+**Request budget.** ~96 daily-candle requests (PDH/PDL, regime, range) + ~96 opening-range requests + per closed bar one batched quote
+(2 requests for 96 names) and an intraday history request for at most 15 names nearest a level + one batched mark per 30 s and one bar
+request per open position per bar. About 500-900 a day, against STOCKS_API_DAILY_MAX 1,800.
+
+## Amendment 2026-12-02 (c): champion / challenger, and the shadow arms pruned (owner's call)
+
+**Setup.** CHAMPION = the live config (Rs3.5L, conviction sizing, no trade/lot/cooldown caps, drawdown throttle off, NIFTY 100 stock
+engine). CHALLENGER = the immediate old strategy as of commit 7231b37 (2026-12-01): the same entry/exit logic with the Rs50,000 book,
+the 8%-of-book risk budget and 4-lot ceiling, the drawdown throttle, 2 trades a day, a 6-bar (30 min) cooldown after a loss, BANKNIFTY
+only, no shadow arms. It runs in the SAME process in parallel as a second Runner (`bnf_runner.build_challenger`) with its own state and
+logs in `<STATE_DIR>/challenger/`, sharing the broker, the API budget and rate window, the option chain and the PCR history, and never
+driving the recorders. Both see identical data, so a difference is the sizing/caps (and the stock engine), not the draw.
+`CHALLENGER_PIN` freezes every entry/exit/sizing parameter at its 2026-12-01 value; changing the pin is a decision to be logged here.
+A failure in the challenger is logged and swallowed; it cannot stop the champion. Forward only: the challenger starts 2026-12-02 with
+an empty log (its Rs50k book restarts at 50,000; the champion's earlier 28 trades are not part of the comparison).
+
+**Comparison and rule** (`research/champion_challenger.py <champion_logs> <challenger_logs>`). Daily return on each side's own
+start-of-day book. Descriptive until 40 sessions. At >= 40: the champion keeps its sizing only if the 95% CI (bootstrap over DAYS) of the
+mean daily difference (champion - challenger) is above 0 AND its max drawdown is within 40% of its book; if the CI is entirely below 0 or
+the drawdown limit is broken the champion adopts the challenger's sizing and caps; otherwise "no difference shown" and the simpler
+(challenger) sizing is kept. The stock engine is a separate sample judged at 60 closed trades (CI resampled by day), not part of this rule.
+
+**Shadow arms pruned** (evidence from the logs on 2026-12-02; arms have no say over the champion's trades):
+- early-entry (coil gate off): 14 closed records, total -Rs8,694, mean -Rs621, 5 wins. Against the gated strategy's +Rs535 over 28
+  trades this says the coil gate earns its place. DISCARDED.
+- stale-off (let stale trades run): 6 records, -Rs4,909 against the real stale exits' -Rs4,053 on the same trades (-Rs857). The stale
+  rule was not harmful. DISCARDED, rule unchanged.
+- NIFTY weekly selling (bnf_premium): the owner chose to stay with option buying; it never recorded a trade. OFF (code kept).
+- KEPT: profit-wait (13 records, -Rs9,058 vs the real -Rs11,219 on the same trades, +Rs2,161, driven by one trade; review at 20) and
+  the overnight carry arm (2 nights; a measurement of a different product, ~15 requests a day). Neither is folded into the challenger:
+  a challenger that is not exactly the old strategy would stop answering the question it exists for.

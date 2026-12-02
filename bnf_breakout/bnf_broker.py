@@ -69,7 +69,8 @@ class ApiBudget:
     """Daily call counter persisted to disk, plus a minimum gap between calls."""
 
     def __init__(self, state_dir: str, max_calls: int, min_gap: float, today: str,
-                 sleep=time.sleep, clock=time.monotonic):
+                 sleep=time.sleep, clock=time.monotonic, per_minute: int | None = None,
+                 optional_per_minute: int | None = None, stocks_per_minute: int | None = None):
         self.path = os.path.join(state_dir, 'api_budget.json')
         self.max_calls, self.min_gap, self.today = max_calls, min_gap, today
         self._sleep, self._clock = sleep, clock
@@ -77,6 +78,8 @@ class ApiBudget:
         self.calls = 0
         self.by_label = {}
         self.blocked_until = 0.0            # wall-clock epoch
+        self.per_minute, self.optional_per_minute, self.stocks_per_minute = per_minute, optional_per_minute, stocks_per_minute
+        self._recent = []                   # [(monotonic time, label)] of calls in the last minute
         self._load()
 
     def _load(self):
@@ -110,7 +113,13 @@ class ApiBudget:
     def remaining(self) -> int:
         return max(self.max_calls - self.calls, 0)
 
-    def allow(self, essential: bool, now_epoch: float | None = None) -> tuple:
+    def _window(self, label: str | None):
+        """(calls in the last 60 s, of which stock-engine calls)."""
+        now = self._clock()
+        self._recent = [(t, l) for t, l in self._recent if now - t < 60.0]
+        return len(self._recent), sum(1 for _, l in self._recent if str(l).startswith('stk_'))
+
+    def allow(self, essential: bool, now_epoch: float | None = None, label: str | None = None) -> tuple:
         now_epoch = now_epoch if now_epoch is not None else time.time()
         if now_epoch < self.blocked_until:
             # a daily-cap reply is a fact about the whole account: even an exit
@@ -118,6 +127,14 @@ class ApiBudget:
             return False, 'rate_limited'
         if not essential and self.calls >= self.max_calls:
             return False, f'budget {self.calls}/{self.max_calls} spent (non-essential refused)'
+        if self.per_minute:
+            n, n_stk = self._window(label)
+            cap = self.per_minute if essential else (self.optional_per_minute or self.per_minute)
+            if n >= cap:
+                return False, f'minute window {n}/{cap}'
+            if (not essential and self.stocks_per_minute and str(label).startswith('stk_')
+                    and n_stk >= self.stocks_per_minute):
+                return False, f'minute window (stock engine) {n_stk}/{self.stocks_per_minute}'
         return True, 'ok'
 
     def pace(self):
@@ -129,6 +146,7 @@ class ApiBudget:
     def record(self, label: str):
         self.calls += 1
         self.by_label[label] = self.by_label.get(label, 0) + 1
+        self._recent.append((self._clock(), label))
         self._save()
 
     def block(self, seconds: float, now_epoch: float | None = None):
@@ -210,7 +228,7 @@ class Broker:
         if self.f is None:
             return None, 'no client'
         with self._lock:
-            ok, why = self.budget.allow(essential)
+            ok, why = self.budget.allow(essential, label=label)
             if not ok:
                 return None, why
             self.budget.pace()
@@ -230,7 +248,15 @@ class Broker:
         if isinstance(resp, dict) and resp.get('s') != 'ok':
             msg = resp.get('message') or resp.get('errmsg') or ''
             if resp.get('code') == 429 or resp.get('code') == -360 or is_rate_limited(msg):
-                secs = self.c.RATE_LIMIT_BACKOFF_SECONDS if 'day' in str(msg).lower() or resp.get('code') == -360 else 5
+                m_ = str(msg).lower()
+                if 'minute' in m_:
+                    secs = 62            # a per-MINUTE limit clears in a minute; it used to freeze everything for 30
+                elif 'second' in m_:
+                    secs = 3
+                elif 'day' in m_ or resp.get('code') == -360:
+                    secs = self.c.RATE_LIMIT_BACKOFF_SECONDS
+                else:
+                    secs = 5
                 with self._lock:
                     self.budget.block(secs)
                 self._say('warning', f'[API] {label}: RATE LIMITED ({str(msg)[:90]}) - backing off {secs}s')
@@ -296,6 +322,22 @@ class Broker:
         return dict(ltp=ltp,
                     bid=float(bid) if bid not in (None, 0, '0') else None,
                     ask=float(ask) if ask not in (None, 0, '0') else None), 'ok'
+
+    def get_bars_symbol(self, symbol: str, today: str, now: datetime, essential: bool = False, label: str = 'stk_bars'):
+        """Today's 5-minute bars (closed only) for ANY symbol. The stock engine's per-name call."""
+        resp, st = self._call(label, lambda: self.f.history(dict(
+            symbol=symbol, resolution='5', date_format='1', range_from=today, range_to=today, cont_flag='1')), essential)
+        if resp is None or st != 'ok':
+            return None, st
+        return bnf_data.candles_to_bars(resp.get('candles'), now, self.c.BAR_MINUTES), 'ok'
+
+    def get_daily_symbol(self, symbol: str, start: str, end: str, essential: bool = False, label: str = 'stk_daily'):
+        """Daily candles [[epoch, o, h, l, c, v], ...] for ANY symbol, oldest first. (list | None, status)."""
+        resp, st = self._call(label, lambda: self.f.history(dict(
+            symbol=symbol, resolution='D', date_format='1', range_from=start, range_to=end, cont_flag='1')), essential)
+        if resp is None or st != 'ok':
+            return None, st
+        return list(resp.get('candles') or []), 'ok'
 
     def option_chain_for(self, symbol: str, timestamp: str = '', strikecount: int = 15, label: str = 'chain'):
         """Fyers option chain for ANY underlying (the premium arm reads NIFTY). Non-essential.

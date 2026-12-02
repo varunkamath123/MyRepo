@@ -73,7 +73,7 @@ def candles_to_bars(candles: list, now: datetime | None = None, bar_minutes: int
     (or within a couple of seconds of now) is dropped.
     """
     now = now or datetime.now(IST)
-    rows = []
+    seen = {}
     for c in candles or []:
         try:
             t = datetime.fromtimestamp(float(c[0]), IST)
@@ -83,9 +83,11 @@ def candles_to_bars(candles: list, now: datetime | None = None, bar_minutes: int
             continue                                        # still forming
         hhmm = t.strftime('%H:%M')
         if OPEN_HHMM <= hhmm <= LAST_BAR_HHMM:
-            rows.append((hhmm, float(c[1]), float(c[2]), float(c[3]), float(c[4]),
-                         float(c[5]) if len(c) > 5 and c[5] is not None else 0.0))
-    rows.sort(key=lambda r: r[0])
+            # keyed by bar time: Fyers has been seen to return a completed day's 5-minute candles TWICE (150 for 75 bars,
+            # for the index and for stocks alike, found 2026-12-02), which made every bar look doubled and non-contiguous
+            seen[hhmm] = (hhmm, float(c[1]), float(c[2]), float(c[3]), float(c[4]),
+                          float(c[5]) if len(c) > 5 and c[5] is not None else 0.0)
+    rows = sorted(seen.values(), key=lambda r: r[0])
     return dict(T=[r[0] for r in rows],
                 O=np.array([r[1] for r in rows], float),
                 H=np.array([r[2] for r in rows], float),
