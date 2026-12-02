@@ -169,6 +169,7 @@ class StockOptions:
         self.names = list(universe) if universe is not None else self._load_universe()
         self.day = None
         self._queue = None                                         # (bar index, [names still to evaluate])
+        self._marked = None                                        # when open positions were last priced
         self.ctx, self.orng, self.master, self.cfgs = {}, {}, {}, {}
         self._warned = 0.0
         self.st = dict(day=None, last_bar=-1, open={}, pnl_total=0.0, n_closed=0, opened_today=0, quotes_last=None)
@@ -258,7 +259,9 @@ class StockOptions:
         try:
             if self.day != today:
                 self._new_day(now, today)
-            if self.st['open']:
+            if self.st['open'] and (self._marked is None
+                                    or (now - self._marked).total_seconds() >= float(self.c.STOCKS_POLL_SECONDS) - 1.5):
+                self._marked = now                                 # at its own cadence, however often the loop wakes
                 self._manage(now, today, deadline)
             hhmm = now.strftime('%H:%M')
             if hhmm >= '09:10' and len(self.ctx) < len(self.names) and _t.monotonic() < deadline:

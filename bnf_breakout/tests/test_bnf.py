@@ -3022,6 +3022,50 @@ ok('build_challenger returns a Runner on the challenger config with its own logs
    bc.c.STARTING_CAPITAL == 50_000 and bc.drive_recorders is False and bc.stocks is None and bc.shadow is None
    and os.path.isdir(os.path.join(bc.state_dir, 'logs')))
 
+# --- 8m8. an eager wake-up must not multiply requests (2026-12-02: the day's whole budget was gone by 12:55) ---
+print('\n--- polling cadence ---')
+
+
+def hammer(rg, start, minutes, every=5):
+    """Wake the runner every `every` seconds from `start` (HH:MM) for `minutes`, as the stock engine's hints did."""
+    t0 = at(start, 10)
+    for k in range(int(minutes * 60 / every)):
+        rg.now = t0 + timedelta(seconds=k * every)
+        rg.refresh()
+        rg.r.step()
+
+
+rq = Rig(flat_tape(55800), COIL_RATIO_MAX=0.0)             # never enters
+rq.go('09:55')
+h0 = rq.ff.h_calls
+hammer(rq, '10:00', 10)
+ok('flat and woken 120 times in 10 minutes, bars are fetched about once per closed bar (core + the early-entry arm), not once per wake-up',
+   1 <= rq.ff.h_calls - h0 <= 6, rq.ff.h_calls - h0)
+rp_ = Rig(flat_tape(55800), THESIS_CONFIRM_BARS=999)
+rp_.go('09:55')
+rp_.go('10:35')
+ok('(a position is open for the next check)', rp_.r.state['position'] is not None)
+q0, h0 = len(rp_.ff.q_calls), rp_.ff.h_calls
+hammer(rp_, '10:36', 2)
+ok('in a position and woken 24 times in 2 minutes, the premium is polled about every 20 s (<= 8 quotes incl. the arms)',
+   4 <= len(rp_.ff.q_calls) - q0 <= 10, len(rp_.ff.q_calls) - q0)
+ok('...and bars are fetched only when a bar closes', rp_.ff.h_calls - h0 <= 3, rp_.ff.h_calls - h0)
+rp_.ff.premium['*'] = dict(lp=200.0, bid=199.0, ask=201.0)
+hammer(rp_, '10:39', 1)
+eq('a stop is still taken within one poll interval', rp_.r.state['position'], None)
+
+fyM2, brM2, engM2, outM2, dirM2, cfM2 = stk_rig()
+for hh, ss in (('09:10', 10), ('09:50', 5), ('10:35', 10)):
+    go_(fyM2, engM2, hh, ss)
+ok('(stock positions open)', len(engM2.st['open']) >= 1)
+m0 = brM2.budget.by_label.get('stk_mark', 0)
+for k in range(24):
+    fyM2.now = at('10:36', 0) + timedelta(seconds=5 * k)
+    engM2.step(fyM2.now)
+ok('stock positions are priced about every 30 s however often the engine is stepped (<= 5 marks in 2 minutes)',
+   3 <= brM2.budget.by_label.get('stk_mark', 0) - m0 <= 5, brM2.budget.by_label.get('stk_mark', 0) - m0)
+ok('the shipped daily budget leaves room under the 5,000 plan', 4000 <= bnf_config.MAX_API_CALLS_PER_DAY <= 4500)
+
 # --- 8n. preflight ---
 rig = Rig(flat_tape(55800))
 names = {n: okk for n, okk, _ in rig.r.preflight()}

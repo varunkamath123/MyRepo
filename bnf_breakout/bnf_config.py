@@ -357,7 +357,8 @@ STAMP_BUY_PCT = 0.00003
 # polling three indices, three strategies and every phantom position. This one
 # fetches ONE series once per closed bar and polls an option only while holding.
 EXIT_POLL_SECONDS = 20
-MAX_API_CALLS_PER_DAY = 3000      # 60% of the plan; entries stop scanning past
+MAX_API_CALLS_PER_DAY = 4300      # 86% of the 5,000 plan (was 3,000; raised 2026-12-02 for the stock engine and the
+                                  # challenger: expected ~2,500-3,000 a day after the polling-cadence fix); entries stop past
                                   # this, exits NEVER stop
 API_MIN_GAP_SECONDS = 0.35        # stays under 5 requests/second
 # FOUND 2026-12-02: the Standard plan ALSO allows only 50 requests/MINUTE ('You've reached the Standard plan limit of 50
