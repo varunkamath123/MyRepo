@@ -398,6 +398,28 @@ st = two_pos(); ev_ = sb.run_day(st, UNI[:2], D_AB, TODAY, vol_adj=1.0, regime=A
 check("equity above margin -> no margin call", not [e for e in ev_ if e["event"] == "MARGIN_SQUAREOFF"] and st["stats"]["capital"].get("margin_calls", 0) == 0)
 sb.CAPITAL_ACCOUNT = _cap0
 
+print("MR: per-name broker margin rates (fallback 18%)")
+st = fresh(); st["positions"]["AAA"] = mk2("AAA", RECENT, 100.0, slot=True)
+_, mg1 = sb._capital_account(st, {"AAA": {"df": DF, "px": 100.0, "vol": 1000.0, "margin_rate": 0.25}})
+_, mg2 = sb._capital_account(st, {"AAA": {"df": DF, "px": 100.0, "vol": 1000.0}})
+check("the capital account uses the broker's per-name rate when the run has it (25% -> Rs2,500) and 18% otherwise (Rs1,800)", abs(mg1 - 2500.0) < 1e-6 and abs(mg2 - 1800.0) < 1e-6)
+sb.CAPITAL_ACCOUNT = 4_000.0; _bsq1 = sb.BROKER_SQUAREOFF; sb.BROKER_SQUAREOFF = False
+st = fresh(); sb.run_day(st, UNI, {"DDD": {"df": DF, "px": 102.0, "vol": 3000.0, "margin_rate": 0.35}}, TODAY, vol_adj=1.0, regime=ABOVE)
+a1 = st["positions"]["DDD"]["slot"]
+st = fresh(); ev_ = sb.run_day(st, UNI, {"DDD": {"df": DF, "px": 102.0, "vol": 3000.0, "margin_rate": 0.25}}, TODAY, vol_adj=1.0, regime=ABOVE)
+e = [r for r in ev_ if r["event"] == "ENTRY"][0]
+check("the entry margin test uses the candidate's own rate: 35% (Rs3,570 > the Rs3,200 limit) -> no slot; 25% (Rs2,550) -> slot; the ENTRY records the rate",
+      a1 is False and st["positions"]["DDD"]["slot"] is True and abs(e["margin_rate"] - 0.25) < 1e-9)
+sb.BROKER_SQUAREOFF = True
+st = two_pos(); ev_ = sb.run_day(st, UNI[:2], {"AAA": {"df": DF, "px": 100.0, "vol": 1000.0, "margin_rate": 0.30}, "BBB": {"df": DF, "px": 102.0, "vol": 1000.0, "margin_rate": 0.18}}, TODAY, vol_adj=1.0, regime=ABOVE)
+check("the square-off order follows the broker's margins: AAA (30% -> Rs3,000) goes first although BBB has the bigger notional",
+      [x["symbol"] for x in ev_ if x["event"] == "MARGIN_SQUAREOFF"] == ["AAA"])
+sb.BROKER_SQUAREOFF = _bsq1; sb.CAPITAL_ACCOUNT = _cap0
+_rg = sb.requests.get
+sb.requests.get = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("network down"))
+check("load_margin_rates returns nothing (every name falls back to 18%) when the broker is unreachable", sb.load_margin_rates({"AAA": {"px": 100.0}}) == {})
+sb.requests.get = _rg
+
 print("CS: the unleveraged cash ledger (5 x 20% of equity, shares, delivery costs, stale rotation)")
 _cash0 = sb.CASH_CAPITAL
 sb.CASH_CAPITAL = 100_000.0

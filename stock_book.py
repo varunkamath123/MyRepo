@@ -94,6 +94,7 @@ import json
 import logging
 import os
 import sys
+import time
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -127,7 +128,7 @@ ROTATE_STALE            = True        # when a new signal finds the capital (3) 
 STALE_MIN_HELD          = 15          # sessions held (incl. today) before a position can be called stale
 STALE_PEAK_ATR          = 1.5         # stale = peak gain since entry still below this many entry-ATRs
 CAPITAL_ACCOUNT         = 350_000     # the capital ledger run as a REAL account: equity = this + its realised + open P&L (Nov 30 2026)
-MARGIN_RATE             = 0.18        # SPAN + exposure as a share of futures notional (Upstox calculator, Nov 30: 17.3-22.5%; futures_v2/review/margin_check.py)
+MARGIN_RATE             = 0.18        # FALLBACK only: each run now asks the broker's margin calculator per name (load_margin_rates); Nov 30 rates were 17.3-22.5%
 MARGIN_MAX_FRAC         = 0.80        # a new capital-ledger position only if total margin after it <= 80% of the account's equity
 BROKER_SQUAREOFF        = True        # behave like a real broker (Dec 2 2026): equity below the margin required = margin call, positions are squared off until margin <= SQUAREOFF_TARGET x equity. Revert: False
 SQUAREOFF_TARGET        = 0.90        # largest-margin position first (fewest closures); the position stays open in the signal ledger, like a rotation
@@ -344,6 +345,13 @@ def _rotate_out(st: dict, sym: str, ledger: str, px: float, today: str, nifty_no
     log.info("[%s] %s of the %s ledger @ %.2f (%+.2f%%, %d calendar days) -- %s; stays in the signal ledger", sym, "ROTATE OUT" if event == "ROTATE_OUT" else "MARGIN SQUARE-OFF", ledger, px, ret_pct, held, replaced_by)
 
 
+def _mrate(data: dict, sym: str) -> float:
+    """The broker's margin as a share of notional for this name today (Upstox calculator, fetched each run), MARGIN_RATE when unavailable."""
+    d = data.get(sym)
+    r = d.get("margin_rate") if d else None
+    return float(r) if r else MARGIN_RATE
+
+
 def _mark(data: dict, sym: str, p: dict) -> float:
     d = data.get(sym)
     return d["px"] if d is not None else p["entry_price"]
@@ -355,7 +363,7 @@ def _capital_account(st: dict, data: dict) -> tuple:
     eq = CAPITAL_ACCOUNT + st["stats"]["capital"]["pnl_inr"]; margin = 0.0
     for sym, p in st["positions"].items():
         if p.get("slot"):
-            px = _mark(data, sym, p); eq += (px - p["entry_price"]) * p["lot"]; margin += MARGIN_RATE * px * p["lot"]
+            px = _mark(data, sym, p); eq += (px - p["entry_price"]) * p["lot"]; margin += _mrate(data, sym) * px * p["lot"]
     return eq, margin
 
 
@@ -363,7 +371,7 @@ def _risk_account(st: dict, data: dict) -> tuple:
     eq = RISK_CAPITAL + st["stats"]["risk"]["pnl_inr"]; margin = 0.0
     for sym, p in st["positions"].items():
         if p.get("risk_lots", 0) > 0:
-            px = _mark(data, sym, p); q = p["risk_lots"] * p["lot"]; eq += (px - p["entry_price"]) * q; margin += MARGIN_RATE * px * q
+            px = _mark(data, sym, p); q = p["risk_lots"] * p["lot"]; eq += (px - p["entry_price"]) * q; margin += _mrate(data, sym) * px * q
     return eq, margin
 
 
@@ -514,7 +522,7 @@ def run_day(st: dict, universe: list[dict], data: dict, today: str, vol_adj: flo
             if cs.get("last_call_date") != today:
                 cs["margin_calls"] = cs.get("margin_calls", 0) + 1; cs["last_call_date"] = today
             log.warning("MARGIN CALL: capital account equity Rs%.0f < margin required Rs%.0f -- squaring off", ceq, cmg)
-            order = sorted(((MARGIN_RATE * data[s]["px"] * p["lot"], s) for s, p in st["positions"].items() if p.get("slot") and s in data), reverse=True)
+            order = sorted(((_mrate(data, s) * data[s]["px"] * p["lot"], s) for s, p in st["positions"].items() if p.get("slot") and s in data), reverse=True)
             for _, s_sym in order:
                 if cmg <= SQUAREOFF_TARGET * ceq:
                     break
@@ -550,7 +558,7 @@ def run_day(st: dict, universe: list[dict], data: dict, today: str, vol_adj: flo
             cap_victim = risk_victim = cash_victim = None
             if side == 1:
                 cap_eq, cap_margin = _capital_account(st, data)
-                new_margin = MARGIN_RATE * d["px"] * lots[sym]
+                new_margin = _mrate(data, sym) * d["px"] * lots[sym]
                 margin_ok = cap_margin + new_margin <= MARGIN_MAX_FRAC * cap_eq   # the Rs3.5L account must be able to carry it
                 slot = regime_ok and open_slots < MAX_SLOTS and margin_ok
                 if slot:
@@ -558,7 +566,7 @@ def run_day(st: dict, universe: list[dict], data: dict, today: str, vol_adj: flo
                 elif regime_ok and ROTATE_STALE:                           # no slot or no margin room: free one from the weakest stale holder
                     cap_victim = _stale_victim(st["positions"], data, today, "capital")
                     if cap_victim:
-                        vm = MARGIN_RATE * data[cap_victim]["px"] * st["positions"][cap_victim]["lot"]
+                        vm = _mrate(data, cap_victim) * data[cap_victim]["px"] * st["positions"][cap_victim]["lot"]
                         if cap_margin - vm + new_margin <= MARGIN_MAX_FRAC * cap_eq:
                             _rotate_out(st, cap_victim, "capital", data[cap_victim]["px"], today, nifty_now, sym, write_logs, events)
                             slot = True                                     # one out, one in: open_slots is unchanged
@@ -615,7 +623,7 @@ def run_day(st: dict, universe: list[dict], data: dict, today: str, vol_adj: flo
                    "exit_rule": "trail4" if side == 1 else "channel10_30d",
                    "rotated_out_for_capital": cap_victim, "rotated_out_for_risk": risk_victim, "rotated_out_for_cash": cash_victim,
                    "cash_shares": cash_shares, "cash_notional": cash_shares * d["px"],
-                   "capital_margin_est": (MARGIN_RATE * d["px"] * lots[sym]) if side == 1 else None,
+                   "capital_margin_est": (_mrate(data, sym) * d["px"] * lots[sym]) if side == 1 else None, "margin_rate": _mrate(data, sym) if side == 1 else None,
                    "kronos_dir": kd, "kronos_conf": pos.kronos_conf,
                    "kronos_agrees": (kd == "LONG") if kd is not None else None}
             events.append(rec)
@@ -724,6 +732,35 @@ def refresh_universe():
 
 # ── Commands ──────────────────────────────────────────────────────────────────
 
+def load_margin_rates(data: dict) -> dict:
+    """{symbol: broker margin / notional} from the Upstox margin calculator: the near-month future, one lot, product D (carry-forward). Names it fails for keep MARGIN_RATE."""
+    out = {}
+    try:
+        m = json.loads(gzip.decompress(requests.get("https://assets.upstox.com/market-quote/instruments/exchange/NSE.json.gz", timeout=90).content))
+        today = datetime.now(IST).date(); fut = {}
+        for x in m:
+            s_ = x.get("underlying_symbol")
+            if x.get("segment") == "NSE_FO" and x.get("instrument_type") == "FUT" and s_ in data:
+                exp = datetime.fromtimestamp(x["expiry"] / 1000, IST).date()
+                if exp >= today and (s_ not in fut or exp < fut[s_][0]):
+                    fut[s_] = (exp, x["instrument_key"], int(x["lot_size"]))
+        for s_, (_, key, lot) in fut.items():
+            try:
+                r = requests.post(f"{_BASE}/charges/margin", headers={**_headers(), "Content-Type": "application/json"}, timeout=15,
+                                  json={"instruments": [{"instrument_key": key, "quantity": lot, "transaction_type": "BUY", "product": "D"}]})
+                d_ = (r.json().get("data") or {}) if r.status_code == 200 else {}
+                req = d_.get("required_margin") or d_.get("final_margin")
+                rate = float(req) / (data[s_]["px"] * lot) if req else None
+                if rate and 0.05 <= rate <= 0.60:
+                    out[s_] = rate
+            except Exception:
+                pass
+            time.sleep(0.05)
+    except Exception as e:
+        log.error("broker margin rates unavailable (%s): using %.0f%% for every name", e, MARGIN_RATE * 100)
+    return out
+
+
 def cmd_daily_run(dry: bool, use_kronos: bool):
     st = _load_state()
     universe = _load_universe()
@@ -745,6 +782,12 @@ def cmd_daily_run(dry: bool, use_kronos: bool):
         log.info("%d of %d quotes are not from today -- market closed / holiday; nothing to do", len(stale), len(universe))
         return
     log.info("data ok for %d stocks; stale %s; failed %s", len(data), stale, failed)
+    rates = load_margin_rates(data)
+    for s_, r_ in rates.items():
+        data[s_]["margin_rate"] = r_
+    if rates:
+        log.info("broker margin rates for %d of %d names (median %.1f%%, range %.1f-%.1f%%); the rest use %.0f%%", len(rates), len(data),
+                 sorted(rates.values())[len(rates) // 2] * 100, min(rates.values()) * 100, max(rates.values()) * 100, MARGIN_RATE * 100)
     regime = load_regime()
     if regime:
         log.info("regime: NIFTY %.1f vs 200-DMA %.1f -> %s", regime["nifty"], regime["sma200"],
