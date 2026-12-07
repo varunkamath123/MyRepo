@@ -45,8 +45,11 @@ for title, g in (("LONGS (signal book; capital and risk marks shown by ledger)",
         print(f"  {r.sym:<11}{r.sector:<11}{r.entry:<11}{r.ep:>9,.1f}{r.px:>9,.1f}{r.ret:>+7.2f}{(r.vs_nifty if r.vs_nifty is not None else float('nan')):>+9.2f}{r.inr:>+10,.0f}{r.volx:>6.2f}  {r.ledger:<14}{r.kron:<14}{r.stop:>8,.1f} ({r.stop_d:+.1f}%)   {r.lvl}" + (f"  peak {r.peak:+.1f}%" if r.peak is not None else ""))
 L = R[R.side == "LONG"]
 if len(L):
-    print(f"\nLONG roll-up: {len(L)} positions, {int((L.ret > 0).sum())} up / {int((L.ret <= 0).sum())} down, mean {L.ret.mean():+.2f}% (vs NIFTY {L.vs_nifty.mean():+.2f}%), signal book Rs{L.inr.sum():+,.0f} per-lot")
-    print(f"  capital ledger (3 slots) Rs{L[L.slot].inr.sum():+,.0f}   risk ledger (1% sizing) Rs{L.risk_inr.sum():+,.0f}")
+    print(f"\nOPEN LONGS (unrealised, gross marks): {len(L)} positions, {int((L.ret > 0).sum())} up / {int((L.ret <= 0).sum())} down, mean {L.ret.mean():+.2f}% (vs NIFTY {L.vs_nifty.mean():+.2f}%), "
+          f"signal ledger open Rs{L.inr.sum():+,.0f}")
+    print(f"  open: capital ledger Rs{L[L.slot].inr.sum():+,.0f}   risk ledger Rs{L.risk_inr.sum():+,.0f}")
+    print("  realised (closed, net of costs): " + "   ".join(f"{k} Rs{st['stats'][k]['pnl_inr']:+,.0f} ({st['stats'][k]['n']} closed)" for k in ("signal", "capital", "cash", "risk"))
+          + "   [full split: futures_v2/review/pnl_summary.py]")
     print("  by entry date:  " + "   ".join(f"{d}: n={len(g)} mean {g.ret.mean():+.1f}%" for d, g in L.groupby("entry")))
     print("  by sector:      " + "   ".join(f"{s}: n={len(g)} mean {g.ret.mean():+.1f}%" for s, g in L.groupby("sector")))
     kl = L[L.kron.str.startswith("LONG")]; kn = L[~L.kron.str.startswith("LONG")]
