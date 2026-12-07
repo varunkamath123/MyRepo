@@ -118,6 +118,8 @@ class Runner:
                                     pnls_fn=self._trade_pnls, deployed_fn=self._deployed_premium)
             if getattr(c, 'STOCKS_ENABLED', False) and broker is not None else None)
         self.ctx = None
+        self._core_due = None                      # when the BANKNIFTY scan / position poll next runs
+        self._arms_due = None                      # same for the shadow arms
         self.day = None
         self.state = None
         self.mark = None                           # last option mark (price, pct)
@@ -245,6 +247,7 @@ class Runner:
     def _load_day(self, day: str):
         self.ctx = self._build_ctx(day)
         self._ctx_tried = self.clock()
+        self._core_due = self._arms_due = None
         self.day = day
         self.state = self._load_state(day)
         self._save()
@@ -346,16 +349,25 @@ class Runner:
             except Exception:
                 pass
 
-        pos = self.state.get('position')
-        secs = self._manage(now, pos) if pos else self._scan(now)
+        # THE CORE RUNS AT ITS OWN CADENCE. The loop is woken early by other things (the stock engine, a due overnight
+        # sample); until 2026-12-02 every such wake-up re-fetched bars and re-polled the premium. With the stock engine
+        # waking the loop every 5 s that spent 1,300 'bars' requests and the whole 3,000-a-day budget by 12:55.
+        if self._core_due is None or now >= self._core_due:
+            pos = self.state.get('position')
+            secs = self._manage(now, pos) if pos else self._scan(now)
+            self._core_due = now + timedelta(seconds=max(secs - 1.5, 0.0))
+        else:
+            secs = max((self._core_due - now).total_seconds() + 1.5, 1.0)
         # The shadow arms run AFTER the real position has been handled, so a real exit is on record
         # before a shadow that closes in the same step is compared with it. Never allowed to affect it.
-        for arm in (self.shadow, self.shadow_pw, self.shadow_early):
-            if arm is not None:
-                try:
-                    arm.step(now)
-                except Exception as e:
-                    self.log.warning(f'[SHADOW] step failed: {e}')
+        if self._arms_due is None or now >= self._arms_due:
+            self._arms_due = now + timedelta(seconds=max(float(self.c.SHADOW_POLL_SECONDS) - 1.5, 0.0))
+            for arm in (self.shadow, self.shadow_pw, self.shadow_early):
+                if arm is not None:
+                    try:
+                        arm.step(now)
+                    except Exception as e:
+                        self.log.warning(f'[SHADOW] step failed: {e}')
         if self.overnight is not None:
             try:
                 self.overnight.step(now)

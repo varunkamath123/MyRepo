@@ -169,6 +169,8 @@ class StockOptions:
         self.names = list(universe) if universe is not None else self._load_universe()
         self.day = None
         self._queue = None                                         # (bar index, [names still to evaluate])
+        self._marked = None                                        # when open positions were last priced
+        self._ready = []                                           # this bar's setups, waiting to be funded by conviction
         self.ctx, self.orng, self.master, self.cfgs = {}, {}, {}, {}
         self._warned = 0.0
         self.st = dict(day=None, last_bar=-1, open={}, pnl_total=0.0, n_closed=0, opened_today=0, quotes_last=None)
@@ -221,10 +223,17 @@ class StockOptions:
         dep = sum(p['entry_premium'] * p['lots'] * p['lot'] for p in self.st['open'].values())
         return float(self.st['pnl_total']), float(dep)
 
+    def _book(self) -> float:
+        """The one book: start capital + every closed P&L, BANKNIFTY's and the stocks'."""
+        return float(self.c.STARTING_CAPITAL) + sum(self._pnls_fn()) + self.st['pnl_total']
+
     def _free_cash(self) -> float:
-        book = float(self.c.STARTING_CAPITAL) + sum(self._pnls_fn()) + self.st['pnl_total']
+        """Cash a stock trade may use: the book less all open premium, less whatever of BANKNIFTY's reserve it is not using."""
+        book = self._book()
         _, dep = self.book_extra()
-        return book - dep - float(self._deployed_fn())
+        bnf = float(self._deployed_fn())
+        held_back = max(book * float(self.c.CONV_BNF_RESERVE_PCT) - bnf, 0.0)
+        return book - dep - bnf - held_back
 
     @property
     def calls(self) -> int:
@@ -258,7 +267,9 @@ class StockOptions:
         try:
             if self.day != today:
                 self._new_day(now, today)
-            if self.st['open']:
+            if self.st['open'] and (self._marked is None
+                                    or (now - self._marked).total_seconds() >= float(self.c.STOCKS_POLL_SECONDS) - 1.5):
+                self._marked = now                                 # at its own cadence, however often the loop wakes
                 self._manage(now, today, deadline)
             hhmm = now.strftime('%H:%M')
             if hhmm >= '09:10' and len(self.ctx) < len(self.names) and _t.monotonic() < deadline:
@@ -284,6 +295,7 @@ class StockOptions:
         self.day = today
         self.ctx, self.orng, self.cfgs = {}, {}, {}
         self._queue = None
+        self._ready = []
         self._load_ctx_cache(today)
         self._load_master(today)
 
@@ -383,6 +395,7 @@ class StockOptions:
         import time as _t
         i = self._closed_bar(now)
         if i is None:
+            self._expire_ready(now, today)
             self._queue = None
             return
         if i > self.st['last_bar'] and self._budget_ok():
@@ -393,6 +406,7 @@ class StockOptions:
             if qs is None:
                 return                                               # refused or failed: the same bar is retried next step
             self.st['last_bar'] = i
+            self._expire_ready(now, today)
             cands = []
             for n in names:
                 q = qs.get(eq_symbol(n)) or {}
@@ -417,6 +431,15 @@ class StockOptions:
             if self._consider(now, today, n, i) is False:
                 break                                                # refused by the minute window: the rest waits for the next step
             todo.pop(0)
+        late = _secs(now) - (9 * 3600 + 15 * 60) - 2 - (i + 1) * self.c.BAR_MINUTES * 60
+        if self._ready and (not todo or late >= int(self.c.STOCKS_ALLOCATE_BY_SEC)):
+            self._allocate(now, today, deadline)
+
+    def _expire_ready(self, now, today):
+        """Setups of an older bar that were never funded (refused requests, no time) are recorded and dropped."""
+        for r in self._ready:
+            self._skip(now, today, r['n'], r['d'], 'bar expired before it could be funded')
+        self._ready = []
 
     def _consider(self, now, today, n, i):
         """Evaluate one name at bar i. Returns False when the API refused (the caller keeps the name queued)."""
@@ -438,7 +461,24 @@ class StockOptions:
         if pc is None:
             self._skip(now, today, n, d, 'no contract')
             return True
-        sym, strike, exp, lot = pc
+        self._ready.append(dict(n=n, d=d, pc=pc, k=k, bar=j))
+        return True
+
+    def _allocate(self, now, today, deadline):
+        """Fund the waiting setups, HIGHEST CONVICTION FIRST, each with a slice of the total book (bnf_config, conviction)."""
+        import time as _t
+        self._ready.sort(key=lambda r: -r['d'].conviction.get('score', 0.0))
+        while self._ready and _t.monotonic() < deadline:
+            r = self._ready[0]
+            if r['n'] in self.st['open'] or self._fund(now, today, r) is not False:
+                self._ready.pop(0)
+            else:
+                break                                                # refused by the minute window: next step
+
+    def _fund(self, now, today, r):
+        n, d, k, j = r['n'], r['d'], r['k'], r['bar']
+        cf = self._cfg(n)[0]
+        sym, strike, exp, lot = r['pc']
         q, st = self.b.quote(sym, essential=False)
         if q is None and st.startswith('minute window'):
             return False                                             # refused, not unquotable: try again
@@ -450,10 +490,13 @@ class StockOptions:
             self._skip(now, today, n, d, f'spread {sp:.2f}% > {self.c.STOCKS_MAX_SPREAD_PCT}%', spread=sp, quote=q)
             return True
         fill = float(q['ask'])
-        bs = dict(book=self._free_cash(), risk_mult=1.0, drawdown=0.0)
-        sz = S.size_lots_conviction(fill, bs, d.conviction.get('score', 0.0), cf, free_cash=bs['book'])
+        bs = dict(book=self._book(), risk_mult=1.0, drawdown=0.0)
+        sz = S.size_lots_conviction(fill, bs, d.conviction.get('score', 0.0), cf, free_cash=self._free_cash())
         if sz['lots'] < 1:
-            self._skip(now, today, n, d, f"sized to zero: {sz['why']}")
+            # what is holding the cash, so that 'close a weaker position for a stronger setup' can be judged on real cases
+            held = [dict(name=m, conviction=(p.get('conviction') or {}).get('score'), pnl_pct=p.get('last_pct'),
+                         entry_time=p.get('entry_time')) for m, p in self.st['open'].items()]
+            self._skip(now, today, n, d, f"sized to zero: {sz['why']}", symbol=sym, ask=fill, lot_size=lot, open_positions=held)
             return True
         pos = S.new_position(d, fill, sz['lots'])
         pos.update(underlying=n, symbol=sym, strike=strike, expiry=exp, lot=lot, opt='CE' if d.direction > 0 else 'PE',
@@ -489,6 +532,7 @@ class StockOptions:
             pct = (mark - p['entry_premium']) / p['entry_premium']
             p['polls'] += 1
             p['prem_best'], p['prem_worst'] = max(p['prem_best'], pct), min(p['prem_worst'], pct)
+            p['last_pct'] = round(pct * 100, 2)
             cf, _ = self._cfg(n) if n in self.ctx and n in self.master else (stock_cfg(self.c, p['lot'], 1.0), 1.0)
             dec = None
             if hhmm >= self.c.FORCE_CLOSE:

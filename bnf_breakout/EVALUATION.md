@@ -431,3 +431,35 @@ the drawdown limit is broken the champion adopts the challenger's sizing and cap
 - KEPT: profit-wait (13 records, -Rs9,058 vs the real -Rs11,219 on the same trades, +Rs2,161, driven by one trade; review at 20) and
   the overnight carry arm (2 nights; a measurement of a different product, ~15 requests a day). Neither is folded into the challenger:
   a challenger that is not exactly the old strategy would stop answering the question it exists for.
+
+### 2026-12-02: first champion/challenger session, INVALID for the comparison (polling-cadence bug); fixed the same evening
+**Bug.** The runner re-ran its BANKNIFTY scan / premium poll and the shadow arms on EVERY wake-up, and the new stock engine wakes the
+loop every 5-30 s. 'bars' requests: 1,308 against a normal ~200; the 3,000-a-day budget was spent at 12:55. After that no non-essential
+request went out: no BANKNIFTY or stock entries after ~12:55 (stock scans stopped at the 12:55 bar), the challenger stopped scanning at
+13:00, and the overnight arm missed its 15:20 entry. The minute window was also saturated from 09:55 (859 refused scans). Exits and
+force-closes kept working (essential calls). Fixed: the core and the arms run on their own cadence however often the loop wakes; stock
+positions are priced every STOCKS_POLL_SECONDS; daily budget 3,000 -> 4,300. Tests reproduce the bug (123 bar requests in 10 minutes
+without the fix, 5 with it).
+**Treatment.** 2026-12-02 is EXCLUDED from the champion/challenger comparison (both sides lost the afternoon). The trades that did
+happen are real paper trades and stay in their logs: champion BANKNIFTY 1 (-Rs2,769), challenger 1 (-Rs1,998), champion stocks 23
+(-Rs31,969); they count in the 30-trade and 60-stock-trade samples.
+**Also seen (NOT changed; the owner's decision).** Conviction sizing takes a fraction of the FREE cash in the order candidates arrive. The
+first stock entry (ADANIENSOL, 10:35) took Rs2.04L, 58% of the book, and lost Rs24,580 (77% of the day's stock loss); later entries got
+what was left (down to Rs17k), 17 stock setups and 3 BANKNIFTY setups (11:35, 11:45, 12:20) were refused for lack of cash. The stock
+engine starves BANKNIFTY, and "conviction sizing" is in practice arrival-order sizing. This also means the champion's BANKNIFTY trades
+are not the challenger's.
+
+## Amendment 2026-12-02 (d): conviction sizing by slice, ranked within a bar, BANKNIFTY reserve (owner agreed)
+
+**Changed** (champion only; the challenger is unaffected). Per-trade budget = TOTAL book x 20% (CONV_SLICE_PCT) x conviction, never more
+than the free cash, at least one lot if it fits (was: a share of the FREE cash, in arrival order). The stock engine evaluates all of a
+bar's setups, then funds them HIGHEST CONVICTION FIRST (by 100 s after the bar close at the latest). It leaves 20% of the book
+(CONV_BNF_RESERVE_PCT) for BANKNIFTY. A setup refused for cash now records its contract, ask, and every open position's conviction and
+current P&L. Champion sizing before and after this change is not comparable: the champion/challenger comparison counts sessions from
+2026-12-03.
+
+**Rotation (closing a weaker open trade for a stronger new one) is NOT implemented.** First day, 23 stock trades: Spearman(conviction,
+premium return) = -0.12, p = 0.60, i.e. no sign the score ranks outcomes; rotating on it would pay the spread and fees to swap one
+unranked bet for another. To be judged on the refused-for-cash records: at >= 30 of them, compare what the refused setup would have made
+under the same exit rules (priced from Fyers history before the 29 Dec expiry) with what the weakest held trade made from that moment,
+net of one extra round trip. Rotation is worth a live paper test only if that difference is above 0 with a day-resampled 95% CI.

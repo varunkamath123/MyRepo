@@ -29,13 +29,15 @@ import numpy as np
 
 RNG = np.random.default_rng(17)
 START = {'champion': 350_000.0, 'challenger': 50_000.0}
+# sessions left out of the comparison, with the reason (EVALUATION.md says the same)
+EXCLUDE = {'2026-12-02': 'request budget spent by 12:55 (polling-cadence bug); both sides lost the afternoon'}
 
 
 def load(logs, pattern='bnf_trades_*.jsonl', since='0'):
     out = []
     for f in sorted(glob.glob(os.path.join(logs, pattern))):
         day = os.path.basename(f).split('_')[-1][:10]
-        if day < since:
+        if day < since or day in EXCLUDE:
             continue
         for ln in open(f, encoding='utf-8', errors='ignore'):
             try:
@@ -51,7 +53,7 @@ def load(logs, pattern='bnf_trades_*.jsonl', since='0'):
 
 def sessions(logs, since):
     return sorted({os.path.basename(f).split('_')[-1][:10] for f in glob.glob(os.path.join(logs, 'bnf_decisions_*.jsonl'))
-                   if os.path.basename(f).split('_')[-1][:10] >= since})
+                   if os.path.basename(f).split('_')[-1][:10] >= since and os.path.basename(f).split('_')[-1][:10] not in EXCLUDE})
 
 
 def daily_returns(trades, days, start):
@@ -97,8 +99,11 @@ def describe(name, trades, days, start):
     return r, curve
 
 
-def main(champ, chal, since='2026-12-02'):
+def main(champ, chal, since='2026-12-03'):
     days = sorted(set(sessions(champ, since)) | set(sessions(chal, since)))
+    for d, why in sorted(EXCLUDE.items()):
+        if d >= since:
+            print(f'excluded {d}: {why}')
     tc, th = load(champ, since=since), load(chal, since=since)
     print(f'sessions {len(days)} ({days[0] if days else "-"} .. {days[-1] if days else "-"}); champion BANKNIFTY trades {len(tc)}, challenger trades {len(th)}')
     if not days:
@@ -163,5 +168,5 @@ def main(champ, chal, since='2026-12-02'):
 
 
 if __name__ == '__main__':
-    since = sys.argv[sys.argv.index('--since') + 1] if '--since' in sys.argv else '2026-12-02'
+    since = sys.argv[sys.argv.index('--since') + 1] if '--since' in sys.argv else '2026-12-03'
     main(sys.argv[1], sys.argv[2], since)
