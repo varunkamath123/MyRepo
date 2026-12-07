@@ -147,7 +147,7 @@ st_, cf, bl = run(55500.0, NEUTRAL)
 check("2nd red unsupported day: still held, held_red keeps the FIRST price", "BANKNIFTY" in st_.positions and cf["held_red"]["BANKNIFTY"]["price"] == 55300.0 and st_.positions["BANKNIFTY"].unsupported_streak == 2)
 st_, cf, bl = run(54500.0, NEUTRAL)
 held = (ENTRY - 54500.0) * 30
-check("green + unsupported -> CONFIDENCE_DECAY closes", "BANKNIFTY" not in st_.positions and abs(st_.realised_pnl - held) < 1, f"({st_.realised_pnl:+,.0f})")
+check("green + unsupported -> CONFIDENCE_DECAY closes, realised P&L booked NET of the Rs968 round trip (C1, Dec 7)", "BANKNIFTY" not in st_.positions and abs(st_.realised_pnl - (held - 968.0)) < 1, f"({st_.realised_pnl:+,.0f})")
 check("held pair settled: fired-at-first-red vs held", cf["held_pairs"]["closed"] == 1 and abs(cf["held_pairs"]["sum_fired"] - red1) < 1 and abs(cf["held_pairs"]["sum_held"] - held) < 1 and cf["held_red"] == {})
 rec = [r for r in lines(pt.DECAY_CF_LOG) if r["event"] == "DECAY_HELD_RED_CLOSE"][-1]
 check("log record: value_of_holding = held - fired", abs(rec["value_of_holding_inr"] - (held - red1)) < 1 and rec["exit_reason"] == "CONFIDENCE_DECAY", f"({rec['value_of_holding_inr']:+,.0f})")

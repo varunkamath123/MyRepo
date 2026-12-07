@@ -180,6 +180,24 @@ LOT_SIZES = {
     "SENSEX":    20,
 }
 
+# Round-trip cost per lot, deducted from every REAL exit (audit fix C1, Dec 7 2026: the ledger was gross until then).
+# Measured Nov 2026 from the depth recorder: exchange fees + taxes (~0.029% of notional) + half the median bid-ask
+# spread on each side. Counterfactual / shadow comparisons stay gross on both sides, so their differences are unchanged.
+ROUND_TRIP_COST_INR = {
+    "NIFTY":     767.0,
+    "BANKNIFTY": 968.0,
+    "SENSEX":    968.0,      # not measured; BANKNIFTY's figure as a conservative stand-in
+}
+
+
+def _apply_costs(inst: str, record: dict, pnl_gross: float) -> float:
+    """Book the round-trip cost on a real exit record: pnl_inr becomes NET, the gross and the cost are kept beside it."""
+    cost = ROUND_TRIP_COST_INR.get(inst, 968.0)
+    record["pnl_gross_inr"] = pnl_gross
+    record["cost_inr"] = cost
+    record["pnl_inr"] = pnl_gross - cost
+    return pnl_gross - cost
+
 # MiroFish news veto: only block on a fairly strong OPPOSING lean, not a mild
 # one — this is a veto for outright contradiction, not a confirmation filter.
 MIROFISH_FILE            = Path(__file__).parent / "mirofish_scores.json"
@@ -742,12 +760,13 @@ def cmd_daily_run(instruments: list[str]):
         price  = px[inst]
         reason = check_exit(inst, pos, ctx[inst], price, decay_mode=_decay_mode(inst))
         if reason:
-            pnl, record = _close_position_record(inst, pos, reason, price, today)
-            state.realised_pnl += pnl
+            pnl, record = _close_position_record(inst, pos, reason, price, today)   # pnl stays GROSS for the counterfactual trackers below
+            net = _apply_costs(inst, record, pnl)
+            state.realised_pnl += net
             state.trade_count  += 1
-            log.info("[%s] EXIT %s @ %.1f  reason=%s  PnL INR %+.0f  "
+            log.info("[%s] EXIT %s @ %.1f  reason=%s  PnL INR %+.0f net (%+.0f gross - %.0f costs)  "
                      "(predicted INR %s)  [held from %s]",
-                     inst, pos.direction, price, reason, pnl,
+                     inst, pos.direction, price, reason, net, pnl, record["cost_inr"],
                      f"{record['predicted_profit_inr']:+.0f}" if record['predicted_profit_inr'] is not None else "n/a",
                      pos.entry_date)
             _log_trade(record)
@@ -1113,11 +1132,7 @@ def cmd_morning_scan():
         pts = ((price - pos.entry_price) if pos.direction == "LONG"
                else (pos.entry_price - price))
         pnl = pts * pos.lot_size
-        state.realised_pnl += pnl
-        state.trade_count  += 1
-        log.info("[%s] NEWS_EXIT %s @ %.1f (%s)  MiroFish score=%.2f  reasons=%s  PnL INR %+.0f",
-                 inst, pos.direction, price, src, score, mf.get("reasons"), pnl)
-        _log_trade({
+        rec = {
             "event":            "EXIT",
             "instrument":       inst,
             "direction":        pos.direction,
@@ -1131,7 +1146,13 @@ def cmd_morning_scan():
             "lot_size":         pos.lot_size,
             "mirofish_score":   score,
             "mirofish_reasons": mf.get("reasons"),
-        })
+        }
+        net = _apply_costs(inst, rec, pnl)
+        state.realised_pnl += net
+        state.trade_count  += 1
+        log.info("[%s] NEWS_EXIT %s @ %.1f (%s)  MiroFish score=%.2f  reasons=%s  PnL INR %+.0f net (%+.0f gross)",
+                 inst, pos.direction, price, src, score, mf.get("reasons"), net, pnl)
+        _log_trade(rec)
         del state.positions[inst]
 
     _save_state(state)
@@ -1142,7 +1163,7 @@ def print_status(state: PaperState):
     sep = "=" * 60
     print(f"\n{sep}")
     print(f"  PAPER TRADER STATUS  |  Capital: INR {state.capital:,.0f}")
-    print(f"  Realised P&L : INR {state.realised_pnl:+,.0f}  ({state.trade_count} trades closed)")
+    print(f"  Realised P&L : INR {state.realised_pnl:+,.0f} net of costs  ({state.trade_count} trades closed)")
     print(sep)
 
     if state.positions:
@@ -1255,6 +1276,50 @@ def cmd_reset():
     _save_state(_load_state())
 
 
+def cmd_restate_history(dry: bool = False):
+    """One-time audit restatement (Dec 7 2026).
+    C1: every EXIT logged before costs were deducted gets its round-trip cost (ROUND_TRIP_COST_INR); the state's realised P&L is
+        reduced by the total.
+    C2: an entry or exit dated on a weekend (no NSE session) is restated to the last weekday before it -- the session whose price
+        was used. Prices and P&L are left unchanged on purpose (conservative: a rule-faithful exit at the next session's run could
+        have been better or worse; for the 9 Jul trade it would have been Rs5,823 better).
+    The raw records are never edited: one RESTATEMENT record is appended, and the function refuses to run twice."""
+    path = Path(TRADES_LOG)
+    recs = [json.loads(l) for l in path.read_text().splitlines() if l.strip()] if path.exists() else []
+    if any(r.get("event") == "RESTATEMENT" for r in recs):
+        print("already restated (a RESTATEMENT record exists); nothing done")
+        return None
+    state = _load_state()
+    trades, corrections, total = [], [], 0.0
+    for r in recs:
+        if r.get("event") != "EXIT" or "cost_inr" in r:
+            continue
+        c = ROUND_TRIP_COST_INR.get(r["instrument"], 968.0)
+        total += c
+        trades.append({"instrument": r["instrument"], "direction": r["direction"], "entry_date": r["entry_date"],
+                       "exit_date": r["exit_date"], "pnl_gross_inr": r["pnl_inr"], "cost_inr": c, "pnl_net_inr": r["pnl_inr"] - c})
+        for fld in ("entry_date", "exit_date"):
+            d = date.fromisoformat(r[fld])
+            if d.weekday() >= 5:
+                corrections.append({"instrument": r["instrument"], "entry_date": r["entry_date"], "field": fld, "booked": r[fld],
+                                    "restated": (d - timedelta(days=d.weekday() - 4)).isoformat(),
+                                    "note": "booked on a non-trading day at the previous session's price; date restated to that "
+                                            "session, price and P&L unchanged"})
+    rec = {"event": "RESTATEMENT", "date": date.today().isoformat(),
+           "reason": "audit 2026-12-07: C1 costs were not deducted; C2 records dated on non-trading days",
+           "cost_model_inr_per_round_trip": ROUND_TRIP_COST_INR, "trades": trades, "total_cost_inr": total,
+           "realised_before_inr": state.realised_pnl, "realised_after_inr": state.realised_pnl - total, "date_corrections": corrections}
+    print(f"{'DRY RUN: ' if dry else ''}restating {len(trades)} exits: costs INR {total:,.0f}; realised INR {state.realised_pnl:+,.0f} -> "
+          f"{state.realised_pnl - total:+,.0f}; {len(corrections)} date correction(s): "
+          + ", ".join(f"{c['instrument']} {c['field']} {c['booked']} -> {c['restated']}" for c in corrections))
+    if dry:
+        return rec
+    _log_trade(rec)
+    state.realised_pnl -= total
+    _save_state(state)
+    return rec
+
+
 # ── CLI ───────────────────────────────────────────────────────────────────────
 
 def main():
@@ -1267,7 +1332,13 @@ def main():
                         help="Include SENSEX in active instruments")
     parser.add_argument("--morning-scan", action="store_true",
                         help="Pre-market news-exit scan for open positions only (~09:20 IST)")
+    parser.add_argument("--restate-history", action="store_true",
+                        help="One-time audit restatement: deduct costs from pre-Dec-7 exits, flag non-trading-day dates")
+    parser.add_argument("--dry-run", action="store_true", help="With --restate-history: print what would change, write nothing")
     args = parser.parse_args()
+    if args.restate_history:
+        cmd_restate_history(dry=args.dry_run)
+        return
 
     instruments = list(ACTIVE_INSTRUMENTS)
     if args.sensex:
