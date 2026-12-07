@@ -1143,6 +1143,35 @@ real_rec.wait()
 hb2 = json.load(open(os.path.join(rig.dir, 'status.json')))
 eq('...with a chain block in status.json', sorted(hb2['chain']), ['fail', 'last_error', 'last_ok', 'ok'])
 
+# 2026-12-07 defect: bars judged on missing chain data must be visible (log WARNING + status.json), not silent
+class _ListHandler(logging.Handler):
+    def __init__(self):
+        super().__init__()
+        self.msgs = []
+
+    def emit(self, record):
+        self.msgs.append((record.levelno, record.getMessage()))
+
+
+rigM = Rig(flat_tape(55800), OI_GATE_ENABLED=True, OI_ON_MISSING='pass', OI_MISSING_WARN_EVERY_BARS=2,
+           THESIS_CONFIRM_BARS=999, TARGET_PREMIUM_PCT=99.0)
+_hM = _ListHandler()
+rigM.r.log.addHandler(_hM)
+try:
+    rigM.go('09:55')
+    rigM.go('10:00')
+finally:
+    rigM.r.log.removeHandler(_hM)
+_warnM = [m for lv, m in _hM.msgs if lv == logging.WARNING and m.startswith('[OI] no usable chain snapshot')]
+ok('a bar judged with no chain snapshot logs a WARNING that the gate is PASSING on missing data',
+   len(_warnM) >= 1 and 'PASSING' in _warnM[0], _hM.msgs[-5:])
+_stM = json.load(open(os.path.join(rigM.dir, 'status.json')))
+ok('...and status.json counts those bars for the day (oi_missing)',
+   (_stM.get('oi_missing') or {}).get('bars', 0) >= 1 and (_stM.get('oi_missing') or {}).get('day') == DAY, _stM.get('oi_missing'))
+rigN = Rig(flat_tape(55800))                         # the gate off: nothing to report
+rigN.go('09:55')
+eq('...while with the OI gate off nothing is counted', json.load(open(os.path.join(rigN.dir, 'status.json'))).get('oi_missing'), None)
+
 # nothing in the DECISION code may consume the chain: it is logging only
 src_strategy = open(os.path.join(os.path.dirname(HERE), 'bnf_strategy.py'), encoding='utf-8').read()
 src_runner_entry = open(os.path.join(os.path.dirname(HERE), 'bnf_runner.py'), encoding='utf-8').read()
@@ -1312,7 +1341,7 @@ eq('SHADOW still refuses when ANOTHER gate fails', ev(oi_feat(), cfg_=cfgS, day_
 import bnf_config as _bc2       # noqa: E402
 eq('the shipped config evaluates the OI gate', _bc2.OI_GATE_ENABLED, True)
 eq('the shipped config has the volume gate OFF since 2026-10-27', _bc2.VOLUME_MODE, 'off')
-eq('...and REFUSES entries again since 2026-11-26 (owner call; shadow 2026-10-24..11-25)', _bc2.OI_GATE_BLOCKS, True)
+eq('...and is back in SHADOW since 2026-12-07 (PCR z one-signed for days; refused 2026-11-26..12-07, shadow 10-24..11-25)', _bc2.OI_GATE_BLOCKS, False)
 eq('...passing (visibly) when chain data is missing, so an outage cannot stop trading', _bc2.OI_ON_MISSING, 'pass')
 eq('...evaluating both conditions', (_bc2.OI_USE_PCR, _bc2.OI_USE_WALLS), (True, True))
 eq('...but only PCR vetoes; the wall rule is recorded only', _bc2.OI_WALLS_BLOCKS, False)
@@ -1521,6 +1550,41 @@ src()
 eq('after discovery it costs ONE call per snapshot', len(ffc.calls), 3)
 eq('...with the epoch cached', ffc.calls[2]['timestamp'], '1795428600')
 eq("every call is counted against the budget under the label 'chain'", brc.budget.by_label.get('chain'), 3)
+
+# 2026-12-07 defect: a cached expiry epoch that the broker stops accepting must not poison every later snapshot
+class StaleEpochFyers(FakeChainFyers):
+    """Rejects the cached Nov epoch the first time it is used after discovery, as Fyers did all day on Dec 7."""
+    def __init__(self):
+        super().__init__()
+        self.reject = False
+
+    def optionchain(self, d):
+        self.calls.append(dict(d))
+        if self.reject and d.get('timestamp') == '1795428600':
+            self.reject = False
+            return dict(s='error', code=-300, message='Please provide valid expiry')
+        return self.resp
+
+
+ffs = StaleEpochFyers()
+srcs = CH.FyersChainSource(lambda: mk_broker(ffs), today_fn=lambda: TODAY)
+srcs()                                              # discovery + traded series: epoch cached
+ffs.reject = True
+n0 = len(ffs.calls)
+chs = srcs()
+eq('a rejected cached epoch is dropped and rediscovered in the same snapshot (Dec 7 2026 defect)', chs['expiry'], '2026-11-24')
+eq('...costing the failed call, one discovery call and one traded-series call', len(ffs.calls) - n0, 3)
+eq('...the retry is a discovery call (no timestamp)', ffs.calls[n0 + 1]['timestamp'], '')
+srcs()
+eq('...and the next snapshot is back to one call with the re-cached epoch', (len(ffs.calls) - n0, ffs.calls[-1]['timestamp']),
+   (4, '1795428600'))
+ffe = FakeChainFyers(dict(s='error', code=-300, message='Please provide valid expiry'))
+raised = False
+try:
+    CH.FyersChainSource(lambda: mk_broker(ffe), today_fn=lambda: TODAY)()
+except RuntimeError as e:
+    raised = 'valid expiry' in str(e)
+ok('with no cached epoch a failure still raises, after exactly one call (no retry loop)', raised and len(ffe.calls) == 1, len(ffe.calls))
 
 # on a day the nearest IS the traded series, discovery needs no second call
 ffn = FakeChainFyers()
@@ -2614,10 +2678,25 @@ cK = mk_cfg(SIZING_MODE='conviction', CONV_MAX_DEPLOY=0.5, STARTING_CAPITAL=350_
 eq('CONV_MAX_DEPLOY caps the conviction used', S.size_lots_conviction(400.0, S.book_state([], cK), 1.0, cK)['lots'], 2)
 
 # shipped config: no trade cap, no cooldown, no drawdown throttle
-eq('shipped: no daily trade cap, no cooldown, no throttle, conviction sizing',
+eq('shipped: no daily trade cap, no cooldown, no throttle, flat sizing (since 2026-12-07; conviction before)',
    (bnf_config.MAX_TRADES_PER_DAY >= 10 ** 6, bnf_config.COOLDOWN_BARS_AFTER_LOSS, bnf_config.DD_THROTTLE_ENABLED, bnf_config.SIZING_MODE),
-   (True, 0, False, 'conviction'))
+   (True, 0, False, 'flat'))
 ok('shipped config validates', bnf_config.validate() == [])
+
+# SIZING_MODE 'flat' (2026-12-07 amendment): MIN_LOTS always, whatever the book or the conviction, if it fits in the cash
+cF = mk_cfg(SIZING_MODE='flat', STARTING_CAPITAL=350_000)
+eq('flat sizing: one lot on a big book', S.size_lots_flat(1000.0, cF, free_cash=350_000)['lots'], 1)
+eq('...zero when one lot does not fit in the free cash, and it says why',
+   (S.size_lots_flat(1000.0, cF, free_cash=20_000)['lots'], 'free cash' in S.size_lots_flat(1000.0, cF, free_cash=20_000)['why']), (0, True))
+eq('...zero with no premium', S.size_lots_flat(None, cF)['lots'], 0)
+ok("validate() accepts 'flat' and still rejects an unknown mode",
+   validate_with(SIZING_MODE='flat') == [] and any('SIZING_MODE' in x for x in validate_with(SIZING_MODE='bogus')))
+rF_ = Rig(flat_tape(55800), SIZING_MODE='flat', STARTING_CAPITAL=350_000, MAX_TRADES_PER_DAY=10 ** 6, COOLDOWN_BARS_AFTER_LOSS=0,
+          DD_THROTTLE_ENABLED=False, THESIS_CONFIRM_BARS=999)
+rF_.go('10:35')
+pF_ = rF_.r.state['position']
+ok('RUNNER: flat sizing opens exactly one lot on a Rs3.5L book and logs it as flat',
+   pF_ is not None and pF_['lots'] == 1 and str(pF_.get('sizing', '')).startswith('flat'), (pF_ or {}).get('lots'))
 ok('validate() rejects an unknown sizing mode', any('SIZING_MODE' in x for x in validate_with(SIZING_MODE='yolo')))
 cShip = mk_cfg(MAX_TRADES_PER_DAY=bnf_config.MAX_TRADES_PER_DAY, COOLDOWN_BARS_AFTER_LOSS=0)
 bars_ = mk_session(DAY, base=55800.0, step=5.0, seed=3)
@@ -2849,8 +2928,9 @@ for hh, ss in (('09:10', 10), ('09:50', 5)):
     go_(fyL, engL, hh, ss)
 go_(fyL, engL, '10:38', 0)
 eq('a bar more than 150 s old is not traded on (the price has moved on)', (engL.st['open'], fyL.n['Q']), ({}, 0))
-ok('the shipped config validates with the engine on', bnf_config.validate() == [] and bnf_config.STOCKS_ENABLED is True)
-ok('validate() rejects a poll interval that would hammer the API', any('STOCKS_POLL_SECONDS' in x for x in validate_with(STOCKS_POLL_SECONDS=2)))
+ok('the shipped config validates, with the engine PAUSED since 2026-12-07', bnf_config.validate() == [] and bnf_config.STOCKS_ENABLED is False)
+ok('...and validates with the engine switched back on', validate_with(STOCKS_ENABLED=True) == [])
+ok('validate() rejects a poll interval that would hammer the API', any('STOCKS_POLL_SECONDS' in x for x in validate_with(STOCKS_ENABLED=True, STOCKS_POLL_SECONDS=2)))
 
 # runner level
 rE = Rig(flat_tape(55800), MAX_TRADES_PER_DAY=1)
@@ -2926,7 +3006,7 @@ brs.quote('z', True)
 ok('...and a per-second one for a few seconds', 0 < brs.budget.blocked_until - time_mod.time() < 6)
 ok('the shipped limits sit inside the plan (stock < optional < max <= 48)',
    bnf_config.STOCKS_PER_MINUTE < bnf_config.API_OPTIONAL_PER_MINUTE < bnf_config.API_MAX_PER_MINUTE <= 48)
-ok('validate() rejects limits that cross', any('PER_MINUTE' in x for x in validate_with(API_MAX_PER_MINUTE=60)))
+ok('validate() rejects limits that cross', any('PER_MINUTE' in x for x in validate_with(STOCKS_ENABLED=True, API_MAX_PER_MINUTE=60)))
 
 # the stock engine: a refused call keeps the name queued and costs nothing
 fyW, brW2, engW, outW2, dirW2, cfW2 = stk_rig()
@@ -2953,9 +3033,9 @@ eq('the challenger is the immediate old strategy: Rs50k book, risk sizing, 2 tra
 eq('...with no stock engine and no shadow arms of its own',
    (cc_.STOCKS_ENABLED, cc_.SHADOW_STALE_ENABLED, cc_.SHADOW_PROFIT_WAIT_ENABLED, cc_.SHADOW_EARLY_ENTRY_ENABLED, cc_.SHADOW_OVERNIGHT_ENABLED,
     cc_.SHADOW_PREMIUM_ENABLED), (False,) * 6)
-eq('the champion is the opposite on every one of those',
+eq('the champion differs on every one of those (flat sizing and the stock engine paused since 2026-12-07)',
    (bnf_config.STARTING_CAPITAL, bnf_config.SIZING_MODE, bnf_config.MAX_TRADES_PER_DAY >= 10 ** 6, bnf_config.COOLDOWN_BARS_AFTER_LOSS,
-    bnf_config.DD_THROTTLE_ENABLED, bnf_config.STOCKS_ENABLED), (350_000, 'conviction', True, 0, False, True))
+    bnf_config.DD_THROTTLE_ENABLED, bnf_config.STOCKS_ENABLED), (350_000, 'flat', True, 0, False, False))
 pinned = bnf_config.CHALLENGER_PIN
 ok('the pin covers the entry, exit and sizing parameters', all(k in pinned for k in (
     'COIL_RATIO_MAX', 'LEVEL_PROX_PCT', 'HARD_STOP_PREMIUM_PCT', 'TARGET_PREMIUM_PCT', 'THESIS_CONFIRM_PCT', 'TRAIL_ATR_MULT',
@@ -3097,7 +3177,7 @@ ok('a setup refused for lack of cash records what is holding it (name, convictio
    len(ref) >= 1 and ref[0]['open_positions'] and set(ref[0]['open_positions'][0]) >= {'name', 'conviction', 'pnl_pct'}, ref[:1])
 ok('...and the stock engine leaves BANKNIFTY\'s reserve untouched',
    sum(p['entry_premium'] * p['lots'] * p['lot'] for p in engB3.st['open'].values()) <= 80_000)
-ok('validate() rejects an allocation deadline outside the bar\'s life', any('ALLOCATE' in x for x in validate_with(STOCKS_ALLOCATE_BY_SEC=200)))
+ok('validate() rejects an allocation deadline outside the bar\'s life', any('ALLOCATE' in x for x in validate_with(STOCKS_ENABLED=True, STOCKS_ALLOCATE_BY_SEC=200)))
 
 # --- 8n. preflight ---
 rig = Rig(flat_tape(55800))

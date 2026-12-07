@@ -520,6 +520,19 @@ def size_lots_conviction(premium: float, bs: dict, conviction: float, cfg=cfg_de
                     f'(risk at the stop {lots * one_cost * cfg.HARD_STOP_PREMIUM_PCT:,.0f})')
 
 
+def size_lots_flat(premium: float, cfg=cfg_default, free_cash: float | None = None) -> dict:
+    """SIZING_MODE 'flat' (2026-12-07 amendment): always MIN_LOTS, if that many lots fit in the free cash; never more.
+    Used because conviction carried no information (Spearman -0.03 on 139 stock trades; the pre-registered reversion rule)."""
+    if premium is None or premium <= 0:
+        return dict(lots=0, why='no premium')
+    one_cost = premium * cfg.LOT_SIZE
+    lots = int(cfg.MIN_LOTS)
+    if free_cash is not None and lots * one_cost > float(free_cash):
+        return dict(lots=0, why=f'{lots} lot(s) cost {lots * one_cost:,.0f} > free cash {float(free_cash):,.0f}', one_cost=one_cost)
+    return dict(lots=lots, one_cost=one_cost, one_risk=one_cost * cfg.HARD_STOP_PREMIUM_PCT,
+                why=f'flat {lots} lot(s) of {one_cost:,.0f} (risk at the stop {lots * one_cost * cfg.HARD_STOP_PREMIUM_PCT:,.0f})')
+
+
 def size_lots(premium: float, bs: dict, cfg=cfg_default) -> dict:
     """Lots for one entry. Floors, never rounds, so the stated risk is a ceiling.
     Returns lots=0 only when even one lot cannot be afforded."""

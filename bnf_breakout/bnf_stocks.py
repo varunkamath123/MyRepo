@@ -491,7 +491,10 @@ class StockOptions:
             return True
         fill = float(q['ask'])
         bs = dict(book=self._book(), risk_mult=1.0, drawdown=0.0)
-        sz = S.size_lots_conviction(fill, bs, d.conviction.get('score', 0.0), cf, free_cash=self._free_cash())
+        if getattr(self.c, 'SIZING_MODE', 'conviction') == 'flat':
+            sz = S.size_lots_flat(fill, cf, free_cash=self._free_cash())
+        else:
+            sz = S.size_lots_conviction(fill, bs, d.conviction.get('score', 0.0), cf, free_cash=self._free_cash())
         if sz['lots'] < 1:
             # what is holding the cash, so that 'close a weaker position for a stronger setup' can be judged on real cases
             held = [dict(name=m, conviction=(p.get('conviction') or {}).get('score'), pnl_pct=p.get('last_pct'),
