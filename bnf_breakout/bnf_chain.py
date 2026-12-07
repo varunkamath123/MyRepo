@@ -300,6 +300,13 @@ class FyersChainSource:
         n = int(self.c.CHAIN_STRIKES_EACH_SIDE)
         ts = self._ts.get(key)
         data, st = b.option_chain(ts or '', n)
+        if data is None and ts:
+            # A cached expiry epoch can stop being accepted (2026-12-07: "Please provide valid expiry" on all 76 calls,
+            # because the cache was never cleared and every later call repeated the same request). Forget it and
+            # rediscover from the nearest series, once per snapshot.
+            self._ts.pop(key, None)
+            ts = None
+            data, st = b.option_chain('', n)
         if data is None:
             raise RuntimeError(f'fyers chain: {st}')
         expiries = self._parse_expiries(data.get('expiryData'))

@@ -9,5 +9,5 @@
   (no I/O); `bnf_chain.py` is logging only and must never be imported by the strategy (a test asserts it).
 - Before pushing: `python tests/test_bnf.py` must show 0 failed, and `python bnf_runner.py --preflight` must pass.
 - Fyers limits: 5,000 requests/day and 50/minute. Exits must never wait on optional calls.
-- Open deadline: price the refused-for-cash setups on Dec-expiry stock options before Dec 29 2026
-  (Fyers drops expired option history).
+- Stock engine PAUSED since 2026-12-07 (EVALUATION.md amendment): restart only on a pre-registered replay on stock 5-minute history.
+  The Dec-29 pricing deadline for refused-for-cash setups is closed (rotation study dropped).

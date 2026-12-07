@@ -435,6 +435,8 @@ class Runner:
         self._save()
 
         oi = self._oi_state(now, float(bars['C'][i]))
+        if getattr(self.c, 'OI_GATE_ENABLED', False) and oi is None:
+            self._note_oi_missing(now)
         d = S.evaluate_entry(bars, i, self.ctx, dict(
             trades_today=self.state['trades_today'], open_positions=0,
             last_loss_bar=self.state.get('last_loss_bar'), oi=oi), self.c)
@@ -459,6 +461,23 @@ class Runner:
         self.log.info(f"[SETUP] bar {i} {T[i]} direction={'CALL' if d.direction > 0 else 'PUT'} "
                       f"level={d.thesis['level']} gates={ {k: v[1] for k, v in d.gates.items()} }")
         return self._enter(now, bars, i, d, wait)
+
+    def _note_oi_missing(self, now: datetime):
+        """Count and SAY when a bar is judged without a usable chain snapshot. On 2026-12-07 the chain failed all day and
+        the gate passed every bar (OI_ON_MISSING='pass') with nothing at WARNING level; this makes that visible in the log
+        and in status.json (oi_missing)."""
+        m = getattr(self, '_oi_miss', None)
+        if m is None or m.get('day') != self.day:
+            m = self._oi_miss = dict(day=self.day, bars=0, first=None, last=None)
+        stamp = now.isoformat(timespec='seconds')
+        m['bars'] += 1
+        m['first'] = m['first'] or stamp
+        m['last'] = stamp
+        every = max(1, int(getattr(self.c, 'OI_MISSING_WARN_EVERY_BARS', 6)))
+        if m['bars'] == 1 or m['bars'] % every == 0:
+            mode = 'PASSING' if getattr(self.c, 'OI_ON_MISSING', 'block') == 'pass' else 'BLOCKING'
+            self.log.warning(f"[OI] no usable chain snapshot for this bar ({m['bars']} bar(s) today, since {m['first'][11:16]}): "
+                             f"the OI gate is {mode} entries on missing data")
 
     def _oi_state(self, now: datetime, spot: float):
         """The OI/PCR features for this bar, or None if there is no usable snapshot."""
@@ -485,10 +504,14 @@ class Runner:
         q = res['quote']
         fill = self._buy_fill(q)
         bs = S.book_state(self._trade_pnls(), self.c)
-        if getattr(self.c, 'SIZING_MODE', 'risk') == 'conviction':
+        mode = getattr(self.c, 'SIZING_MODE', 'risk')
+        if mode in ('conviction', 'flat'):
             x_pnl, x_dep = self.stocks.book_extra() if self.stocks is not None else (0.0, 0.0)
             bs = dict(bs, book=bs['book'] + x_pnl)            # one book: the stock engine's closed P&L counts, its open premium is not free
-            sz = S.size_lots_conviction(fill, bs, (d.conviction or {}).get('score', 0.0), self.c, free_cash=bs['book'] - x_dep)
+            if mode == 'flat':
+                sz = S.size_lots_flat(fill, self.c, free_cash=bs['book'] - x_dep)
+            else:
+                sz = S.size_lots_conviction(fill, bs, (d.conviction or {}).get('score', 0.0), self.c, free_cash=bs['book'] - x_dep)
         else:
             sz = S.size_lots(fill, bs, self.c)
         if sz['lots'] < 1:
@@ -622,6 +645,8 @@ class Runner:
                 api_calls=getattr(bb, 'calls', None), api_budget=self.c.MAX_API_CALLS_PER_DAY,
                 chain=(self.chain.status() if self.chain is not None else None),
                 chain_log=(self.chain_log.status() if self.chain_log is not None else None),
+                oi_missing=(dict(getattr(self, '_oi_miss', None) or {}) if (getattr(self, '_oi_miss', None) or {}).get('day') == self.day
+                            else None),
                 shadow=(self.shadow.status() if self.shadow is not None else None),
                 shadow_pw=(self.shadow_pw.status() if self.shadow_pw is not None else None),
                 shadow_early=(self.shadow_early.status() if self.shadow_early is not None else None),

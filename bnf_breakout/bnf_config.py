@@ -76,7 +76,9 @@ DD_THROTTLE_MIN_MULT = 0.25       # ... down to a quarter of normal risk
 # HONEST STATUS: none of these inputs has predicted P&L in this project (tight coil: 0 for 4; rv_iv as a continuous input
 # flips sign; conviction sizing was one of the four levers falsified in REBUILD_PLAN). Sizing up on a signal that carries
 # no information only multiplies the noise. It is logged on every trade and judged forward (EVALUATION.md, 2026-12-02).
-SIZING_MODE = 'conviction'        # 'conviction' | 'risk' (the old 8%-of-book budget with MAX_LOTS and the drawdown throttle)
+SIZING_MODE = 'flat'              # 'flat' | 'conviction' | 'risk' (the old 8%-of-book budget with MAX_LOTS and the drawdown throttle).
+                                  # 'flat' since 2026-12-07 (EVALUATION.md amendment): MIN_LOTS per trade. The pre-registered conviction
+                                  # check (>= 30 trades, Spearman CI must exclude <= 0) was met on the stock sample: rho -0.03, p 0.69, n 139.
 CONV_MAX_DEPLOY = 1.0             # cap on the conviction used
 CONV_SLICE_PCT = 0.20             # a conviction of 1.0 puts 20% of the total book into one trade
 CONV_BNF_RESERVE_PCT = 0.20       # share of the book the stock engine may not use, so BANKNIFTY setups can be funded
@@ -151,7 +153,10 @@ DIRECTION = 'toward'              # 'toward' = anticipate the break (the thesis)
 # Expect it to cut the trade count, which lengthens the time to a verdict; every setup it blocks
 # is logged with its would-be direction so its effect can be measured (research/oi_gate_shadow.py).
 OI_GATE_ENABLED = True
-OI_GATE_BLOCKS = True             # 2026-11-26 (owner's call): the PCR half REFUSES entries again. Shadow from 2026-10-24
+OI_GATE_BLOCKS = False            # 2026-12-07 (amendment): back to SHADOW. The PCR z (vs the same time of day, prior 20 sessions)
+                                  # was negative on every scanned bar Nov 27 - Dec 4, so the veto acted as a 'puts only' switch.
+                                  # The challenger (CHALLENGER_PIN) keeps it blocking, which makes the pair a forward A/B of the veto.
+                                  # 2026-11-26 (owner's call): the PCR half REFUSED entries again. Shadow from 2026-10-24
                                   # (the 'wall' rule blocked all 7 PUT setups on a -1.2% day and left no trades to
                                   # measure). See EVALUATION.md, amendment 2026-11-26, for the evidence and its limits.
 OI_USE_PCR = True
@@ -280,7 +285,9 @@ CHALLENGER_OVERRIDES = dict(
 # conviction sizing. One position per name, any number of names at once, bounded by cash only. See bnf_stocks.py.
 # What is NOT the same: no OI/PCR gate (no per-stock chain history), no volume gate, and the spot-% thresholds are scaled by
 # each stock's own daily range relative to BANKNIFTY's (STOCKS_REF_DAILY_RANGE_PCT), because they were calibrated on BANKNIFTY.
-STOCKS_ENABLED = True
+STOCKS_ENABLED = False            # 2026-12-07 (amendment): PAUSED. 139 trades, net pnl_pct -2.18%/trade, day-resampled CI
+                                  # [-2.52, -1.86], all 4 days negative; ~55% friction, the rest direction. Restart only on a
+                                  # pre-registered replay on stock 5-minute history net of the measured spreads.
 STOCKS_UNIVERSE_FILE = 'nifty100_universe.json'
 STOCKS_REF_DAILY_RANGE_PCT = 1.1  # BANKNIFTY median daily (high-low)/open, 2023-26 (long_history_review.py: 0.94-1.17 by year)
 STOCKS_SCALE_MIN = 0.7
@@ -308,6 +315,9 @@ OI_ON_MISSING = 'pass'            # 'block' | 'pass'. 'pass' since 2026-11-26, w
                                   # chain outage must not stop the bot trading. The decision/trade log says
                                   # 'no chain data' / 'pcr n/a' so those trades can be excluded from the gate's score.
                                   # ('block' while the gate was shadow, so only evaluable trades were counted.)
+OI_MISSING_WARN_EVERY_BARS = 6     # 2026-12-07 (audit): a bar judged with no usable chain snapshot is logged at WARNING on the
+                                  # first such bar of the day and every 6th after (30 min), and counted in status.json
+                                  # (oi_missing). Dec 7 ran all day on missing data with no warning.
 OI_PCR_HISTORY_SESSIONS = 20
 OI_PCR_MIN_HISTORY = 10
 
@@ -425,8 +435,8 @@ def validate() -> list:
         p.append('MAX_LOTS < MIN_LOTS')
     if STARTING_CAPITAL <= 0:
         p.append('STARTING_CAPITAL must be positive')
-    if SIZING_MODE not in ('conviction', 'risk'):
-        p.append("SIZING_MODE must be 'conviction' or 'risk'")
+    if SIZING_MODE not in ('conviction', 'risk', 'flat'):
+        p.append("SIZING_MODE must be 'conviction', 'risk' or 'flat'")
     if not (0 < CONV_SLICE_PCT <= 1.0) or not (0 <= CONV_BNF_RESERVE_PCT < 1.0):
         p.append('CONV_SLICE_PCT must be in (0,1] and CONV_BNF_RESERVE_PCT in [0,1)')
     if STOCKS_ENABLED and not (30 <= STOCKS_ALLOCATE_BY_SEC <= 140):

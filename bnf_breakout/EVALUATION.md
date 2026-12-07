@@ -463,3 +463,88 @@ premium return) = -0.12, p = 0.60, i.e. no sign the score ranks outcomes; rotati
 unranked bet for another. To be judged on the refused-for-cash records: at >= 30 of them, compare what the refused setup would have made
 under the same exit rules (priced from Fyers history before the 29 Dec expiry) with what the weakest held trade made from that moment,
 net of one extra round trip. Rotation is worth a live paper test only if that difference is above 0 with a day-resampled 95% CI.
+
+## Amendment 2026-12-07: chain-feed fix, stock engine paused, flat sizing, PCR veto back to shadow (owner approved all of it)
+
+Source: the third-party audit of 2026-12-07 (`research/audit_2026-12-07/AUDIT_REPORT_2026-12-07.md`). The owner approved every item the
+same evening: "all of it. Lets stop the stock book - profitability is what needs to be aimed for before scale." Five changes. Two are demonstrable bugs, which rule 1
+allows at any time. Two apply rules already written in this file. Nothing here loosens an entry gate on the strength of a
+P&L result.
+
+**1. Bug fix: the Fyers chain expiry cache (`bnf_chain.FyersChainSource`).**
+- *The bug:* a cached expiry epoch that the broker stops accepting was never dropped, so every later snapshot repeated the
+  same bad request. On 2026-12-07 all 76 calls failed with "Please provide valid expiry" (last_ok 2026-12-04 15:30).
+- *The fix:* drop the cached epoch and rediscover once within the same snapshot.
+- *Tests:* a new test reproduces the Dec 7 reply. It fails on the old code with the same error and passes on the new.
+- *Consequence for the data:* the three 2026-12-07 BANKNIFTY trades (10:50 PE, 11:35 CE, 12:05 PE; -Rs6,881) and all of
+  Dec 7's decisions ran with no chain data. They are excluded from any score of the PCR or wall rules.
+
+**2. Bug fix (visibility): missing chain data is now logged.**
+- A bar judged with no usable snapshot is logged at WARNING on the first such bar of the day and every
+  `OI_MISSING_WARN_EVERY_BARS` (6) bars after that.
+- It is also counted in `status.json` (`oi_missing`: day, bars, first, last).
+- `OI_ON_MISSING` stays `'pass'`.
+
+**3. The stock engine is PAUSED (`STOCKS_ENABLED = False`).**
+- *The 60-trade review, due under amendment 2026-12-02 (b), which set no action rule:*
+  - 139 closed trades over 4 days. Net pnl_pct (after costs, on premium) was -2.18%/trade, day-resampled 95% CI [-2.52, -1.86].
+  - All four days were negative and both halves were negative.
+  - About 55% of the loss is friction (estimated spread Rs33,310 + fees Rs13,990 of -Rs86,288). The rest is mid-to-mid,
+    -0.63%/trade, CI [-0.99, -0.28].
+  - The lowest-spread tercile did worst, so a tighter spread cap is not the remedy.
+- *Action rule, written now, AFTER seeing the result (so it is the owner's decision, not a pre-registered inference; 4 days make the
+  interval optimistic):* a sample whose day-resampled CI of net pnl_pct lies wholly below 0 is paused. The owner's reason: profitability
+  has to be shown before scale is added.
+- *Restart:* only on a pre-registered replay on stock 5-minute history, net of the measured spreads, with its own PASS bar.
+- The refused-for-cash rotation study loses its purpose (conviction does not rank) and is closed. Pricing those setups
+  before 29 Dec is no longer required.
+
+**4. Flat sizing (`SIZING_MODE = 'flat'`: MIN_LOTS = 1 per trade).**
+- *The rule being applied:* the pre-registered conviction check of 2026-12-02 says "at >= 30 trades taken under conviction
+  sizing ... if the CI includes 0 or is negative ... the sizing returns to flat".
+- *The result:* on the stock sample, Spearman(conviction, pnl_pct) = -0.035, p = 0.69, n = 139. The rule is met.
+- On BANKNIFTY every trade in every era was already 1 lot, so this changes nothing there. The verdict statistic stays
+  pnl_pct. The 30-trade count is NOT restarted by this item.
+
+**5. The PCR veto goes back to SHADOW (`OI_GATE_BLOCKS = False`).**
+- *The defect (design, not tuning):*
+  - The z-score compares PCR with the same time of day over the prior 20 sessions. A slowly drifting PCR therefore keeps
+    z on one side for days.
+  - From Nov 27 to Dec 4, z was below 0 on every scanned bar (225 bars; the maximum was -0.72).
+  - In effect the veto was "puts only": 9 of the 10 gated trades were PUTs, and all 11 setups it refused were CALLs
+    (9 of them on Nov 30, a +0.81% day).
+  - That is a standing directional bet. The project's research (PCR "coincident, not leading", `oi_pcr_adx_study.py`) gives
+    it no support.
+- *Evidence against this change, stated up front:*
+  - 10 gated trades cannot show the veto lost money.
+  - The 26 ungated trades before it (+Rs2,519) came mostly from one rally.
+- *Consequences:*
+  - This is a strategy change, so the BANKNIFTY n = 30 count restarts at 0 from 2026-12-08.
+  - The PCR-gated record (Nov 27 - Dec 4, 7 trades with a valid chain) is closed and not pooled with the new count.
+  - The challenger keeps the veto blocking (`CHALLENGER_PIN`), so its log goes on recording what the veto would have done.
+- *If a PCR input is wanted again:* propose a stationary form (e.g. the change in PCR over the last hour) in shadow first.
+  Judge it by the refused-vs-allowed rule of 2026-11-26 after 20 refused setups.
+
+**Champion / challenger.** The question the 40-session rule exists to answer (does conviction sizing beat the challenger's
+risk sizing?) is settled by item 4. Its decision rule is retired. The challenger keeps running unchanged, as a descriptive
+record only.
+- *Note for the owner:* the challenger's book is Rs37,346, and one BANKNIFTY lot has cost Rs28,452-38,043 since Dec 2.
+  It will start refusing some entries for cash.
+
+**Pause line for the Rs3.5L champion book (decided 2026-12-07: option (b), the audit's and my recommendation, covered by "all of it").**
+Rule 4 paused the Rs50k book at -30%. The champion's equity is Rs3.5L plus all closed champion paper P&L (BANKNIFTY and stock logs):
+about Rs2.47L on 2026-12-07 (-29.3%). The line is **Rs1,73,000 (-30% of the 2026-12-07 equity)**. At or below it the champion is
+paused and the owner told. It is checked by hand at each review (350,000 + the sum of `pnl_net` in `bnf_trades_*` and
+`bnf_stock_trades_*`); with 1 lot per trade the risk per trade is about Rs7-10k at the stop, so the line is roughly 8-10 full losses away.
+
+**Also recorded (a FAILED pre-registered test, see `research/hypotheses/2026-12-07-strong-hot-vol-tax.md`).** Realised |move| /
+VIX-implied move on NIFTY after a session with rv > 1.25 x its 60-session median: 0.871, month-block CI [0.815, 0.927], halves
+0.807 / 0.923. FAIL. A strong hot regime narrows the buyer's vol tax but does not remove it. Buying straddles on hot days has no
+support.
+
+**Also recorded (exploratory result, 2026-12-07; `research/regime_gate_review.py`, pre-registered in its docstring).** On 14 years of
+BANKNIFTY daily bars, two extra conditions on the live hot gate ("5-day mean vol > 60-session median", "yesterday's vol > 1.25 x
+median") pass the rule on the NEXT session's best move (+0.26 / +0.30 points of about 1.4) but leave follow-through
+(|close-open| / range) unchanged, and neither would have rescued the Nov 12 - Dec 7 losses on the live trades. Not adopted; not a
+gate. The audit's other experiments (LEVELS without DAYH/DAYL, convex exits in shadow) need a held-out replay on NIFTY / SENSEX
+5-minute history first; none is started.

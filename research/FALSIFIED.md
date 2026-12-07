@@ -35,6 +35,7 @@ Add a line whenever a pre-registered test FAILS (see `research/CLAUDE.md`).
   buyer still -2.0 vol pts (CI -3.4..-0.3); VIX above realised in 79% of windows. -> `bnf_breakout/research/garch_vrp_study.py`
 - **Adding bought options to the futures book** (futures_v2 H19, modelled prices): implied > realised in
   82% of months; buying pays that premium. (Modelled, not real premiums: weaker evidence.)
+- **Long vol on a STRONG hot regime** (Dec 7 2026, NIFTY 2012-26, prev rv > 1.25x median, n=1098): realised/VIX-implied 0.871, CI 0.815..0.927. FAIL; the regime narrows the vol tax, never removes it. -> `research/hypotheses/2026-12-07-strong-hot-vol-tax.md` (script `bnf_breakout/research/strong_hot_vol_tax.py`)
 
 ## Index futures (NIFTY / BANKNIFTY)
 - **Simple intraday rules on 10-min futures** (futures_v2 H21; ORB, last-30-min momentum, midday 3-sigma
