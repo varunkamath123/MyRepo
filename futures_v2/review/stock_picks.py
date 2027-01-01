@@ -6,6 +6,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 import pandas as pd
 import stock_book as sb
+import futures_contracts as fc
 
 SECTOR = {"APOLLOHOSP": "Healthcare", "MAXHEALTH": "Healthcare", "AXISBANK": "Banks", "HDFCBANK": "Banks", "SBIN": "Banks", "BAJAJFINSV": "Financials", "HDFCLIFE": "Financials",
           "EICHERMOT": "Auto", "M&M": "Auto", "MARUTI": "Auto", "HINDUNILVR": "FMCG", "ITC": "FMCG", "TATACONSUM": "FMCG", "INDIGO": "Aviation", "TCS": "IT",
@@ -13,6 +14,7 @@ SECTOR = {"APOLLOHOSP": "Healthcare", "MAXHEALTH": "Healthcare", "AXISBANK": "Ba
 
 st = sb._load_state(); uni = {u["symbol"]: u for u in sb._load_universe()}
 q = sb.load_quotes([uni[s]["key"] for s in set(st["positions"]) | set(st["shorts"])])
+fq = fc.quotes([p["contract"]["key"] for p in list(st["positions"].values()) + list(st["shorts"].values()) if p.get("contract")])
 reg = sb.load_regime(); nifty_now = reg["nifty"] if reg else None
 print(f"NIFTY now {nifty_now:,.1f} (200-DMA {reg['sma200']:,.1f}); {len(st['positions'])} open longs, {len(st['shorts'])} open short-shadow; closed: signal {st['stats']['signal']['n']}, capital {st['stats']['capital']['n']}, risk {st['stats']['risk']['n']}, short shadow {st['stats']['short_shadow']['n']}\n")
 
@@ -22,7 +24,7 @@ for side, book in ((1, st["positions"]), (-1, st["shorts"])):
         pos = sb.StockPos(**p); px = q[uni[sym]["key"]]["px"]; df = sb.load_daily(uni[sym]["key"], bars=60)
         ret = side * (px / pos.entry_price - 1) * 100
         nret = (nifty_now / pos.nifty_entry - 1) * 100 if (nifty_now and pos.nifty_entry) else None
-        inr = side * (px - pos.entry_price) * pos.lot
+        inr = fc.open_gross(p, fc.price_of(p, fq, px), side)          # Rs on the futures contract held; ret% above is the signal's (cash)
         stop = pos.entry_price - side * sb.STOP_ATR * pos.atr
         if side == 1:
             hw = sb._hwm(pos, df, px); atr = sb._atr_now(df, px); trail = hw - sb.TRAIL_ATR * atr
@@ -32,6 +34,8 @@ for side, book in ((1, st["positions"]), (-1, st["shorts"])):
         else:
             hw = None; lvl = "old rules (10d high / 30d)"
         peak = (hw / pos.entry_price - 1) * 100 if hw else None
+        if pos.contract:
+            lvl += f"  [{pos.contract['symbol'].split(' FUT ')[-1]}]"
         rows.append(dict(side="LONG" if side == 1 else "SHORT", sym=sym, entry=pos.entry_date, ep=pos.entry_price, px=px, ret=ret, vs_nifty=(ret - side * nret) if nret is not None else None,
                          inr=inr, ledger=("CAPITAL" if pos.slot else "signal") + (f"+risk x{pos.risk_lots}" if pos.risk_lots else ""), risk_inr=inr * pos.risk_lots if pos.risk_lots else 0.0,
                          volx=pos.volx, kron=f"{pos.kronos_dir}/{pos.kronos_conf}" if pos.kronos_dir else "-", stop=stop, stop_d=(px / stop - 1) * 100 * side, lvl=lvl, peak=peak,

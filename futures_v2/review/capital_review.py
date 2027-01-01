@@ -5,18 +5,20 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 import pandas as pd
 import stock_book as sb
+import futures_contracts as fc
 
 CAPITAL = 350_000
 st = sb._load_state(); uni = {u["symbol"]: u for u in sb._load_universe()}
 q = sb.load_quotes([uni[s]["key"] for s in st["positions"]])
 reg = sb.load_regime()
+fq = fc.quotes([p["contract"]["key"] for p in st["positions"].values() if p.get("contract")])
 rows = []
 for sym, p in st["positions"].items():
     pos = sb.StockPos(**p); px = q[uni[sym]["key"]]["px"]; df = sb.load_daily(uni[sym]["key"], bars=60)
     held = int((df["datetime"].dt.normalize() > pd.Timestamp(pos.entry_date)).sum()) + 1
     hw = sb._hwm(pos, df, px); atr = sb._atr_now(df, px); trail = hw - sb.TRAIL_ATR * atr
-    rows.append(dict(sym=sym, entry=pos.entry_date, ep=pos.entry_price, px=px, lot=pos.lot, slot=pos.slot, volx=pos.volx, ret=(px / pos.entry_price - 1) * 100, inr=(px - pos.entry_price) * pos.lot,
-                     notional=pos.entry_price * pos.lot, now_notional=px * pos.lot, stop_inr=(pos.entry_price - (pos.entry_price - sb.STOP_ATR * pos.atr)) * pos.lot, stop=pos.entry_price - sb.STOP_ATR * pos.atr,
+    rows.append(dict(sym=sym, entry=pos.entry_date, ep=pos.entry_price, px=px, lot=pos.lot, slot=pos.slot, volx=pos.volx, ret=(px / pos.entry_price - 1) * 100, inr=fc.open_gross(p, fc.price_of(p, fq, px)),
+                     notional=pos.entry_price * pos.lot, now_notional=fc.price_of(p, fq, px) * pos.lot, stop_inr=(pos.entry_price - (pos.entry_price - sb.STOP_ATR * pos.atr)) * pos.lot, stop=pos.entry_price - sb.STOP_ATR * pos.atr,
                      trail=trail, peak=(hw / pos.entry_price - 1) * 100, held=held, stale=held >= sb.STALE_MIN_HELD and (hw - pos.entry_price) < sb.STALE_PEAK_ATR * pos.atr,
                      to_stale=max(0, sb.STALE_MIN_HELD - held), rot=pos.capital_rotated_date))
 R = pd.DataFrame(rows); C = R[R.slot].sort_values("inr", ascending=False); O = R[~R.slot]

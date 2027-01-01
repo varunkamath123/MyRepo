@@ -4,7 +4,8 @@
   - Book A: Rs968 BANKNIFTY / Rs767 NIFTY, with the RESTATEMENT applied to trades closed before Dec 7.
   - Book B futures ledgers: 0.10% of notional.
   - Cash ledger: 0.25%.
-- Open = positions marked at the latest quote, gross (the exit cost is paid when they close).
+- Open = positions marked at the latest quote, gross (the exit cost is paid when they close). Futures ledgers are marked on the
+  contract held and include legs already closed by rolls (net of their costs).
 - Per-trade % = net P&L / entry notional of the position in that ledger. For the Rs3.5L capital account it is also shown as % of the
   account.
 
@@ -16,6 +17,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 import stock_book as sb
 import paper_trader as pt
+import futures_contracts as fc
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -37,7 +39,7 @@ def _book_a():
         cost = r.get("cost_inr", restated.get((r["instrument"], r["entry_date"], r["exit_date"])))
         if cost is None:
             raise SystemExit(f"Book A exit without costs and not restated: {r}")
-        net = gross - cost; notional = r["entry_price"] * r["lot_size"]
+        net = gross - cost; notional = r.get("entry_notional") or r["entry_price"] * r["lot_size"]
         ex = redated.get((r["instrument"], r["entry_date"], "exit_date", r["exit_date"]))
         closed.append(dict(name=f"{r['instrument']} {r['direction']}", entry=r["entry_date"], exit=(ex + "*") if ex else r["exit_date"], reason=r.get("exit_reason", "-"),
                            inr=net, pct=net / notional * 100))
@@ -47,8 +49,9 @@ def _book_a():
             px, _ = pt._upstox_ltp_dated(inst)
         except Exception:
             px = p.entry_price
-        sgn = 1 if p.direction == "LONG" else -1
-        opens.append(dict(name=f"{inst} {p.direction}", inr=sgn * (px - p.entry_price) * p.lot_size, pct=sgn * (px / p.entry_price - 1) * 100))
+        fq = fc.quotes([p.contract["key"]]) if p.contract else {}
+        g = pt.open_pnl(p, px, fq)
+        opens.append(dict(name=f"{inst} {p.direction}", inr=g, pct=g / (p.entry_notional or p.entry_price * p.lot_size) * 100))
     return closed, opens, st.realised_pnl
 
 
@@ -77,17 +80,19 @@ def _book_b():
     q = sb.load_quotes([uni[s]["key"] for s in syms]) if syms else {}
     px = {s: q[uni[s]["key"]]["px"] for s in syms}
     opens = {k: [] for k in led}
+    fq = fc.quotes([p["contract"]["key"] for p in list(st["positions"].values()) + list(st["shorts"].values()) if p.get("contract")])
     for s, p in st["positions"].items():
-        ret = (px[s] / p["entry_price"] - 1) * 100; mv = px[s] - p["entry_price"]
-        opens["signal"].append(dict(name=s, inr=mv * p["lot"], pct=ret))
+        one = fc.open_gross(p, fc.price_of(p, fq, px[s])); ret = one / fc.notional(p) * 100          # futures ledgers: the contract held
+        opens["signal"].append(dict(name=s, inr=one, pct=ret))
         if p.get("slot"):
-            opens["capital"].append(dict(name=s, inr=mv * p["lot"], pct=ret))
+            opens["capital"].append(dict(name=s, inr=one, pct=ret))
         if p.get("risk_lots", 0) > 0:
-            opens["risk"].append(dict(name=s, inr=mv * p["lot"] * p["risk_lots"], pct=ret))
-        if p.get("cash_shares", 0) > 0:
-            opens["cash"].append(dict(name=s, inr=mv * p["cash_shares"], pct=ret))
+            opens["risk"].append(dict(name=s, inr=one * p["risk_lots"], pct=ret))
+        if p.get("cash_shares", 0) > 0:                                                              # cash ledger: shares
+            opens["cash"].append(dict(name=s, inr=(px[s] - p["entry_price"]) * p["cash_shares"], pct=(px[s] / p["entry_price"] - 1) * 100))
     for s, p in st["shorts"].items():
-        opens["short_shadow"].append(dict(name=s, inr=-(px[s] - p["entry_price"]) * p["lot"], pct=-(px[s] / p["entry_price"] - 1) * 100))
+        one = fc.open_gross(p, fc.price_of(p, fq, px[s]), -1)
+        opens["short_shadow"].append(dict(name=s, inr=one, pct=one / fc.notional(p) * 100))
     return led, opens, st["stats"]
 
 

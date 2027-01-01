@@ -144,6 +144,7 @@ from backtest import (
     compute_adx, supertrend, fetch_daily, get_signal,
 )
 from config import INSTRUMENTS
+import futures_contracts as fc
 
 # Live Upstox data (complete daily bars + LTP). Falls back to yfinance if unavailable.
 try:
@@ -229,6 +230,14 @@ class Position:
     predicted_risk_reward: float = 0.0   # Kronos's predicted R:R at entry
     entry_confidence:      float = 0.0   # Kronos confidence at entry -- baseline for decay tracking
     unsupported_streak:    int = 0       # consecutive daily reads that no longer support the position
+    # Real futures contract (real positions only, since Jan 1 2027; see futures_contracts.py). Signals and exits stay on the index.
+    contract:       Optional[dict] = None    # {key, symbol, expiry, lot}
+    fut_entry:      Optional[float] = None   # entry price of the current contract leg
+    fut_last:       Optional[float] = None
+    carry_gross:    float = 0.0              # P&L of legs already closed by rolls (and the index move before a contract was assigned)
+    carry_cost:     float = 0.0
+    entry_notional: Optional[float] = None
+    rolls:          int = 0
 
 @dataclass
 class PaperState:
@@ -721,6 +730,70 @@ def _close_position_record(inst: str, pos: Position, reason: str, price: float,
     return pnl, record
 
 
+def _side(pos: Position) -> int:
+    return 1 if pos.direction == "LONG" else -1
+
+
+def _adopt(pos: Position, p: dict):
+    for k, v in p.items():
+        setattr(pos, k, v)
+
+
+def _contract_event(event: str, inst: str, pos: Position, today: str, **extra):
+    _log_trade({"event": event, "instrument": inst, "date": today, "direction": pos.direction, "entry_date": pos.entry_date,
+                "contract": pos.contract["symbol"], "expiry": pos.contract["expiry"], "fut_price": pos.fut_entry, "lot_size": pos.lot_size,
+                "carry_gross_inr": pos.carry_gross, "carry_cost_inr": pos.carry_cost, **extra})
+
+
+def _assign_contract(inst: str, pos: Position, new_c: dict, fut_px: dict, spot: float, today: str):
+    """A position opened before contracts were simulated is moved onto one at today's price."""
+    c = new_c.get(inst)
+    fpx = fut_px.get(c["key"]) if c else None
+    if pos.contract or not fpx:
+        return
+    p = asdict(pos)
+    fc.assign(p, c, fpx, spot, _side(pos), lot_key="lot_size")
+    _adopt(pos, p)
+    _contract_event("CONTRACT_ASSIGNED", inst, pos, today, spot_price=spot)
+    log.info("[%s] CONTRACT %s assigned @ %.1f (index %.1f, carried INR %+.0f)", inst, c["symbol"], fpx, spot, pos.carry_gross)
+
+
+def _roll_if_due(inst: str, pos: Position, new_c: dict, fut_px: dict, today: str):
+    c = pos.contract
+    if not c or not fc.due_to_roll(c, today):
+        return
+    nxt = new_c.get(inst)
+    new_px = fut_px.get(nxt["key"]) if nxt else None
+    old_px = fut_px.get(c["key"]) or pos.fut_last
+    if not new_px or not old_px or nxt["key"] == c["key"]:
+        log.warning("[%s] ROLL DUE (%s expires %s) but no price for the next contract -- will retry next run", inst, c["symbol"], c["expiry"])
+        return
+    p = asdict(pos)
+    leg_net = fc.roll(p, old_px, nxt, new_px, _side(pos), ROUND_TRIP_COST_INR.get(inst, 968.0), lot_key="lot_size")
+    _adopt(pos, p)
+    _contract_event("ROLL", inst, pos, today, from_contract=c["symbol"], from_price=old_px, leg_net_inr=leg_net)
+    log.info("[%s] ROLL %s @ %.1f -> %s @ %.1f (closed leg INR %+.0f net of cost)", inst, c["symbol"], old_px, nxt["symbol"], new_px, leg_net)
+
+
+def _book_exit(inst: str, pos: Position, record: dict, spot_gross: float, fut_px: dict) -> float:
+    """Book a REAL exit: on the futures contract held (rolled legs included), else on the index price as before. Returns the net P&L."""
+    if not pos.contract:
+        return _apply_costs(inst, record, spot_gross)
+    p = asdict(pos)
+    price = fc.price_of(p, fut_px)
+    if pos.contract["key"] not in (fut_px or {}):
+        log.warning("[%s] no quote for %s today: exit booked at its last seen price %.1f", inst, pos.contract["symbol"], price)
+    gross, cost, net = fc.close_out(p, price, _side(pos), ROUND_TRIP_COST_INR.get(inst, 968.0), lot_key="lot_size")
+    record.update(pnl_gross_inr=gross, cost_inr=cost, pnl_inr=net, spot_pnl_inr=spot_gross, contract=pos.contract["symbol"],
+                  fut_entry=pos.fut_entry, fut_exit=price, rolls=pos.rolls, entry_notional=fc.notional(p, "lot_size"))
+    return net
+
+
+def open_pnl(pos: Position, spot: float, fut_px: dict) -> float:
+    p = asdict(pos)
+    return fc.open_gross(p, fc.price_of(p, fut_px, spot), _side(pos), lot_key="lot_size")
+
+
 def cmd_daily_run(instruments: list[str]):
     """
     Single daily run near market close (~15:20 IST).
@@ -751,6 +824,9 @@ def cmd_daily_run(instruments: list[str]):
         except Exception as e:
             log.error("[%s] Data fetch failed: %s — skipping", inst, e)
 
+    held_keys = [p.contract["key"] for p in state.positions.values() if p.contract]
+    new_c, fut_px = fc.market(list(ctx), held_keys, today) if ctx else ({}, {})
+
     # ── PASS 1: real exits ──────────────────────────────────────────────────
     exited_today: set[str] = set()
     for inst in list(state.positions.keys()):
@@ -758,15 +834,19 @@ def cmd_daily_run(instruments: list[str]):
             continue
         pos    = state.positions[inst]
         price  = px[inst]
+        if pos.entry_date != today:
+            _assign_contract(inst, pos, new_c, fut_px, price, today)
+        if pos.contract and fut_px.get(pos.contract["key"]):
+            pos.fut_last = fut_px[pos.contract["key"]]
         reason = check_exit(inst, pos, ctx[inst], price, decay_mode=_decay_mode(inst))
         if reason:
-            pnl, record = _close_position_record(inst, pos, reason, price, today)   # pnl stays GROSS for the counterfactual trackers below
-            net = _apply_costs(inst, record, pnl)
+            pnl, record = _close_position_record(inst, pos, reason, price, today)   # pnl stays GROSS, on the index, for the counterfactual trackers below
+            net = _book_exit(inst, pos, record, pnl, fut_px)
             state.realised_pnl += net
             state.trade_count  += 1
             log.info("[%s] EXIT %s @ %.1f  reason=%s  PnL INR %+.0f net (%+.0f gross - %.0f costs)  "
                      "(predicted INR %s)  [held from %s]",
-                     inst, pos.direction, price, reason, net, pnl, record["cost_inr"],
+                     inst, pos.direction, price, reason, net, record["pnl_gross_inr"], record["cost_inr"],
                      f"{record['predicted_profit_inr']:+.0f}" if record['predicted_profit_inr'] is not None else "n/a",
                      pos.entry_date)
             _log_trade(record)
@@ -815,8 +895,10 @@ def cmd_daily_run(instruments: list[str]):
         else:
             pts = ((price - pos.entry_price) if pos.direction == "LONG"
                    else (pos.entry_price - price))
-            log.info("[%s] HOLD %s  entry=%.1f  live=%.1f  unrealised INR %+.0f",
-                     inst, pos.direction, pos.entry_price, price, pts * pos.lot_size)
+            _roll_if_due(inst, pos, new_c, fut_px, today)
+            log.info("[%s] HOLD %s  entry=%.1f  live=%.1f  unrealised INR %+.0f%s",
+                     inst, pos.direction, pos.entry_price, price, open_pnl(pos, price, fut_px),
+                     f"  ({pos.contract['symbol']} from {pos.fut_entry:.1f})" if pos.contract else "")
             if (_decay_mode(inst) == "profit_only" and pos.unsupported_streak >= 1 and pts < 0
                     and inst not in decay_cf["held_red"]):
                 # Today's read no longer supports the position and it is red: the immediate rule would
@@ -974,7 +1056,11 @@ def cmd_daily_run(instruments: list[str]):
         diag: dict = {}
         direction, confidence, risk_reward, price_target, miro_block = evaluate_signal(inst, ctx[inst], diag)
         price = px[inst]
-        lot   = LOT_SIZES.get(inst, 1)
+        contract = new_c.get(inst)
+        fpx   = fut_px.get(contract["key"]) if contract else None
+        if not fpx:
+            contract = None
+        lot   = contract["lot"] if contract else LOT_SIZES.get(inst, 1)
         try:    # instrumentation only -- must never break the real flow
             _log_daily_read({
                 "date": today, "instrument": inst, "price": price,
@@ -1002,6 +1088,8 @@ def cmd_daily_run(instruments: list[str]):
                 trail_active=False, trail_stop=0.0,
                 predicted_target=price_target, predicted_risk_reward=risk_reward,
                 entry_confidence=confidence,
+                contract=dict(contract) if contract else None, fut_entry=fpx, fut_last=fpx,
+                entry_notional=(fpx * lot) if contract else None,
             )
             log.info("[%s] ENTRY %s @ %.1f  conf=%.0f%%  lot=%d  R:R=%.2f  "
                      "predicted_tgt=%.1f  predicted_profit=INR %+.0f  (same-day close)",
@@ -1015,6 +1103,9 @@ def cmd_daily_run(instruments: list[str]):
                 "entry_price":           price,
                 "confidence":            confidence,
                 "lot_size":              lot,
+                "contract":              contract["symbol"] if contract else None,
+                "expiry":                contract["expiry"] if contract else None,
+                "fut_entry":             fpx,
                 "predicted_risk_reward": risk_reward,
                 "predicted_target":      price_target,
                 "predicted_profit_inr":  predicted_profit_inr,
@@ -1147,7 +1238,8 @@ def cmd_morning_scan():
             "mirofish_score":   score,
             "mirofish_reasons": mf.get("reasons"),
         }
-        net = _apply_costs(inst, rec, pnl)
+        fut_px = fc.quotes([pos.contract["key"]], today) if pos.contract else {}
+        net = _book_exit(inst, pos, rec, pnl, fut_px)
         state.realised_pnl += net
         state.trade_count  += 1
         log.info("[%s] NEWS_EXIT %s @ %.1f (%s)  MiroFish score=%.2f  reasons=%s  PnL INR %+.0f net (%+.0f gross)",
@@ -1170,7 +1262,8 @@ def print_status(state: PaperState):
         print("  OPEN POSITIONS:")
         for inst, pos in state.positions.items():
             print(f"    {inst:<10} {pos.direction}  entry={pos.entry_price:.1f}  "
-                  f"date={pos.entry_date}  lot={pos.lot_size}")
+                  f"date={pos.entry_date}  lot={pos.lot_size}"
+                  + (f"  {pos.contract['symbol']} from {pos.fut_entry:.1f}" if pos.contract else ""))
     else:
         print("  No open positions.")
     print(sep)

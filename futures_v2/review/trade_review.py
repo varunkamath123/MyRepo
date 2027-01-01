@@ -74,7 +74,7 @@ def section_index_book():
     for (inst, ed), e in openp.items():
         px = float(ser[inst].iloc[-1]); sd = 1 if e["direction"] == "LONG" else -1
         print(f"  OPEN {inst} {e['direction']} since {ed} @ {e['entry_price']:,.1f}, conf {e.get('confidence', 0):.2f}, predicted target {e.get('predicted_target', 0):,.0f} "
-              f"(R:R {e.get('predicted_risk_reward', 0):.1f}), now {px:,.1f}: unrealised Rs{sd * (px - e['entry_price']) * e['lot_size']:+,.0f}" + (f"  [would have been blocked: {'+'.join(e['would_have_been_blocked'])}]" if e.get("would_have_been_blocked") else ""))
+              f"(R:R {e.get('predicted_risk_reward', 0):.1f}), now {px:,.1f}: unrealised (index points x lot) Rs{sd * (px - e['entry_price']) * e['lot_size']:+,.0f}" + (f"  [would have been blocked: {'+'.join(e['would_have_been_blocked'])}]" if e.get("would_have_been_blocked") else ""))
     by = {}
     for t in closed:
         by.setdefault(t["exit_reason"], []).append(t["pnl_inr"])

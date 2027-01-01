@@ -2,8 +2,10 @@
 Stock-futures paper book: NIFTY 50, long-only Donchian breakout with volume expansion
 =====================================================================================
 Separate from paper_trader.py (the BANKNIFTY Kronos book): own state, own logs, own cron.
-Runs once a day near the close (15:25 IST) and paper-trades one lot of the stock's future,
-priced on the underlying equity (lot sizes from the Upstox F&O master).
+Runs once a day near the close (15:25 IST) and paper-trades one lot of the stock's future.
+Since Jan 1 2027 every futures position holds a REAL contract (futures_contracts.py): signals, stops and trails are judged on the
+underlying equity, while P&L, margin and costs use the contract's price; it rolls ROLL_DAYS before expiry and pays for it.
+Trades closed before then were priced on the equity and are left as they were. The cash ledger is shares and has no expiry.
 
 Why this rule, and why it is a paper experiment
   Edge here means net expectancy above break-even: win% x avg win > loss% x avg loss after costs.
@@ -105,6 +107,7 @@ import pandas as pd
 import requests
 
 sys.path.insert(0, os.path.dirname(__file__))
+import futures_contracts as fc
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("stock_book")
@@ -172,6 +175,14 @@ class StockPos:
     risk_rotated_date: Optional[str] = None      # ... and the RISK ledger
     cash_shares: int = 0                         # > 0 = also in the unleveraged CASH ledger, this many shares (priced on the cash stock)
     cash_rotated_date: Optional[str] = None      # ... and when it left the CASH ledger through stale rotation
+    contract: Optional[dict] = None              # the futures contract held: {key, symbol, expiry, lot} (None: priced on the cash stock)
+    fut_entry: Optional[float] = None            # entry price of the CURRENT contract leg
+    fut_last: Optional[float] = None             # last seen price of that contract
+    carry_gross: float = 0.0                     # one lot: P&L of legs already closed by rolls (and the cash move before a contract was assigned)
+    carry_cost: float = 0.0                      # one lot: their round-trip costs
+    entry_notional: Optional[float] = None       # notional at entry, the base for % returns
+    rolls: int = 0
+    base_exit_net: Optional[float] = None        # one lot: the trade's net P&L when the OLD exits first fired
 
 
 def _empty_stats() -> dict:
@@ -308,7 +319,7 @@ def _stale_victim(positions: dict, data: dict, today: str, ledger: str) -> Optio
 
 
 def _rotate_out(st: dict, sym: str, ledger: str, px: float, today: str, nifty_now: Optional[float], replaced_by: str,
-                write_logs: bool, events: list, event: str = "ROTATE_OUT") -> None:
+                write_logs: bool, events: list, event: str = "ROTATE_OUT", prices: Optional[dict] = None) -> None:
     """Close the position in ONE ledger ('capital' or 'risk') at today's price to free its slot for `replaced_by`.  The position stays open in the signal ledger
     (the unrotated control) and keeps running under the trail; the ledger's P&L is booked here, so its later exit must not book it again (slot / risk_lots are cleared)."""
     p = st["positions"][sym]; pos = StockPos(**p)
@@ -316,8 +327,14 @@ def _rotate_out(st: dict, sym: str, ledger: str, px: float, today: str, nifty_no
         qty, mult, cpct = pos.cash_shares, 1, CASH_COST_PCT
     else:                                                    # futures ledgers: one lot (x risk lots for the risk ledger)
         qty, mult, cpct = pos.lot, (pos.risk_lots if ledger == "risk" else 1), COST_PCT
-    gross = (px - pos.entry_price) * qty; cost = cpct * pos.entry_price * qty; net = gross - cost
-    ret_pct = ((px - pos.entry_price) / pos.entry_price - cpct) * 100
+    fut_px = None
+    if ledger == "cash":
+        gross = (px - pos.entry_price) * qty; cost = cpct * pos.entry_price * qty; net = gross - cost
+        ret_pct = ((px - pos.entry_price) / pos.entry_price - cpct) * 100
+    else:                                                    # futures ledgers are priced on the contract held; one lot here, `mult` scales it
+        fut_px = fc.price_of(p, prices, px)
+        gross, cost, net = fc.close_out(p, fut_px, 1, cpct * fc.leg_entry(p) * pos.lot)
+        ret_pct = net / fc.notional(p) * 100
     nret = ((nifty_now / pos.nifty_entry - 1) * 100) if (nifty_now and pos.nifty_entry) else None
     hedged = (ret_pct - nret - HEDGE_COST_PCT * 100) if nret is not None else None
     s_ = st["stats"][ledger]
@@ -336,7 +353,7 @@ def _rotate_out(st: dict, sym: str, ledger: str, px: float, today: str, nifty_no
         p["risk_lots"] = 0; p["risk_rotated_date"] = today
     held = int(max(0, (pd.Timestamp(today) - pd.Timestamp(pos.entry_date)).days))
     rec = {"event": event, "book": ledger, "symbol": sym, "direction": "LONG", "entry_date": pos.entry_date, "entry_price": pos.entry_price,
-           "rotate_date": today, "rotate_price": px, "replaced_by": replaced_by, "calendar_days_held": held, "ret_pct": ret_pct, "pnl_inr": net,
+           "rotate_date": today, "rotate_price": px, "fut_price": fut_px, "contract": (pos.contract or {}).get("symbol"), "replaced_by": replaced_by, "calendar_days_held": held, "ret_pct": ret_pct, "pnl_inr": net,
            "pnl_ledger_inr": net * mult, "lots": mult, "qty": qty, "hedged_ret_pct": hedged, "peak_ret_pct": ((p.get("hwm") or pos.entry_price) / pos.entry_price - 1) * 100,
            "still_open_in_signal_ledger": True}
     events.append(rec)
@@ -357,13 +374,54 @@ def _mark(data: dict, sym: str, p: dict) -> float:
     return d["px"] if d is not None else p["entry_price"]
 
 
+def _fut(data: dict, sym: str, p: dict) -> float:
+    """Today's mark of a futures position: its contract's price (the cash price for a position with no contract)."""
+    d = data.get(sym)
+    return fc.price_of(p, d.get("fut") if d else None, d["px"] if d else None)
+
+
+def _contract_event(event: str, sym: str, book: str, p: dict, today: str, write_logs: bool, events: list, **extra) -> None:
+    rec = {"event": event, "book": book, "symbol": sym, "date": today, "contract": p["contract"]["symbol"], "expiry": p["contract"]["expiry"],
+           "fut_price": p["fut_entry"], "lot": p["lot"], "carry_gross_inr": p.get("carry_gross", 0.0), "carry_cost_inr": p.get("carry_cost", 0.0), **extra}
+    events.append(rec)
+    if write_logs:
+        _append(TRADES_LOG, rec)
+
+
+def _assign_contract(p: dict, d: dict, side: int, today: str, sym: str, book: str, write_logs: bool, events: list) -> None:
+    """A position opened before contracts were simulated is moved onto one at today's price."""
+    c = d.get("new")
+    fpx = (d.get("fut") or {}).get(c["key"]) if c else None
+    if p.get("contract") or not fpx:
+        return
+    fc.assign(p, c, fpx, d["px"], side)
+    _contract_event("CONTRACT_ASSIGNED", sym, book, p, today, write_logs, events, cash_price=d["px"])
+    log.info("[%s] CONTRACT %s assigned @ %.2f (cash %.2f, carried INR %+.0f)", sym, c["symbol"], fpx, d["px"], p["carry_gross"])
+
+
+def _roll_if_due(p: dict, d: dict, side: int, today: str, sym: str, book: str, write_logs: bool, events: list) -> None:
+    c = p.get("contract")
+    if not c or not fc.due_to_roll(c, today):
+        return
+    nxt = d.get("new"); prices = d.get("fut") or {}
+    new_px = prices.get(nxt["key"]) if nxt else None
+    old_px = prices.get(c["key"]) or p.get("fut_last")
+    if not new_px or not old_px or nxt["key"] == c["key"]:
+        log.warning("[%s] ROLL DUE (%s expires %s) but no price for the next contract -- will retry next run", sym, c["symbol"], c["expiry"])
+        return
+    leg_cost = COST_PCT * fc.leg_entry(p) * p["lot"]
+    leg_net = fc.roll(p, old_px, nxt, new_px, side, leg_cost)
+    _contract_event("ROLL", sym, book, p, today, write_logs, events, from_contract=c["symbol"], from_price=old_px, leg_net_inr=leg_net)
+    log.info("[%s] ROLL %s @ %.2f -> %s @ %.2f (closed leg INR %+.0f net of cost)", sym, c["symbol"], old_px, nxt["symbol"], new_px, leg_net)
+
+
 def _capital_account(st: dict, data: dict) -> tuple:
     """(equity, margin used) of the capital ledger run as a real CAPITAL_ACCOUNT: equity = account + realised ledger P&L + open P&L marked at today's price;
     margin = MARGIN_RATE x the notional of the positions holding a capital slot."""
     eq = CAPITAL_ACCOUNT + st["stats"]["capital"]["pnl_inr"]; margin = 0.0
     for sym, p in st["positions"].items():
         if p.get("slot"):
-            px = _mark(data, sym, p); eq += (px - p["entry_price"]) * p["lot"]; margin += _mrate(data, sym) * px * p["lot"]
+            px = _fut(data, sym, p); eq += fc.open_gross(p, px); margin += _mrate(data, sym) * px * p["lot"]
     return eq, margin
 
 
@@ -371,7 +429,7 @@ def _risk_account(st: dict, data: dict) -> tuple:
     eq = RISK_CAPITAL + st["stats"]["risk"]["pnl_inr"]; margin = 0.0
     for sym, p in st["positions"].items():
         if p.get("risk_lots", 0) > 0:
-            px = _mark(data, sym, p); q = p["risk_lots"] * p["lot"]; eq += (px - p["entry_price"]) * q; margin += _mrate(data, sym) * px * q
+            px = _fut(data, sym, p); q = p["risk_lots"] * p["lot"]; eq += fc.open_gross(p, px) * p["risk_lots"]; margin += _mrate(data, sym) * px * q
     return eq, margin
 
 
@@ -431,9 +489,13 @@ def run_day(st: dict, universe: list[dict], data: dict, today: str, vol_adj: flo
             d = data.get(sym)
             if d is None:
                 continue
+            if book[sym]["entry_date"] != today:
+                _assign_contract(book[sym], d, side, today, sym, bname, write_logs, events)
             pos = StockPos(**book[sym])
             if pos.entry_date == today:
                 continue
+            if pos.contract and (d.get("fut") or {}).get(pos.contract["key"]):
+                book[sym]["fut_last"] = pos.fut_last = d["fut"][pos.contract["key"]]
             reason = check_exit(pos, d["df"], d["px"], d.get("high"), d.get("low"))
             base_reason = None
             if side == 1:
@@ -441,22 +503,25 @@ def run_day(st: dict, universe: list[dict], data: dict, today: str, vol_adj: flo
                 if pos.base_exit_date is None:
                     base_reason = check_exit_base(pos, d["df"], d["px"])           # what the OLD exits would do on this position
                     if base_reason and not reason:                                  # old rules would be out, the trail holds: record the paper exit
-                        book[sym].update(base_exit_date=today, base_exit_price=d["px"], base_exit_reason=base_reason)
-                        bn = (d["px"] - pos.entry_price) * pos.lot - COST_PCT * pos.entry_price * pos.lot
+                        bn = fc.close_out(book[sym], _fut(data, sym, book[sym]), 1, COST_PCT * fc.leg_entry(book[sym]) * pos.lot)[2]
+                        book[sym].update(base_exit_date=today, base_exit_price=d["px"], base_exit_reason=base_reason, base_exit_net=bn)
                         brec = {"event": "BASE_SHADOW", "book": "base_shadow", "symbol": sym, "direction": "LONG", "entry_date": pos.entry_date,
                                 "entry_price": pos.entry_price, "base_exit_date": today, "base_exit_price": d["px"], "base_exit_reason": base_reason,
-                                "base_ret_pct": ((d["px"] - pos.entry_price) / pos.entry_price - COST_PCT) * 100, "base_pnl_inr": bn,
+                                "base_ret_pct": bn / fc.notional(book[sym]) * 100, "base_pnl_inr": bn,
                                 "live_exit_rule_still_holding": True}
                         events.append(brec)
                         if write_logs:
                             _append(TRADES_LOG, brec)
                         log.info("[%s] BASE SHADOW: old exits would close LONG @ %.2f (%s, %+.2f%%); the 4-ATR trail still holds", sym, d["px"], base_reason, brec["base_ret_pct"])
             if not reason:
+                _roll_if_due(book[sym], d, side, today, sym, bname, write_logs, events)
                 continue
-            gross = side * (d["px"] - pos.entry_price) * pos.lot
-            cost = COST_PCT * pos.entry_price * pos.lot
-            net = gross - cost
-            ret_pct = (side * (d["px"] - pos.entry_price) / pos.entry_price - COST_PCT) * 100
+            fut_px = _fut(data, sym, book[sym])
+            if pos.contract and pos.contract["key"] not in (d.get("fut") or {}):
+                log.warning("[%s] no quote for %s today: exit booked at its last seen price %.2f", sym, pos.contract["symbol"], fut_px)
+            gross, cost, net = fc.close_out(book[sym], fut_px, side, COST_PCT * fc.leg_entry(book[sym]) * pos.lot)
+            base_notional = fc.notional(book[sym])
+            ret_pct = net / base_notional * 100
             nret = ((nifty_now / pos.nifty_entry - 1) * 100) if (nifty_now and pos.nifty_entry) else None
             hedged = (ret_pct - side * nret - HEDGE_COST_PCT * 100) if nret is not None else None
             base = None
@@ -467,8 +532,13 @@ def run_day(st: dict, universe: list[dict], data: dict, today: str, vol_adj: flo
                     bdate, bpx, breason = today, d["px"], base_reason                  # old and new rules both fire today
                 else:
                     bdate, bpx, breason = today, d["px"], "LIVE_FIRST"                 # old rules were still holding: same exit
-                bnet = (bpx - pos.entry_price) * pos.lot - cost
-                bret = ((bpx - pos.entry_price) / pos.entry_price - COST_PCT) * 100
+                if pos.base_exit_date is None:
+                    bnet = net                                                          # both exits are today's
+                elif pos.base_exit_net is not None:
+                    bnet = pos.base_exit_net
+                else:                                                                   # recorded before contracts: priced on the cash stock
+                    bnet = (bpx - pos.entry_price) * pos.lot - COST_PCT * pos.entry_price * pos.lot
+                bret = bnet / base_notional * 100
                 bs = st["stats"]["base_shadow"]
                 bs["n"] += 1; bs["wins"] += 1 if bnet > 0 else 0
                 bs["pnl_inr"] += bnet; bs["cost_inr"] += cost; bs["sum_ret_pct"] += bret
@@ -499,6 +569,8 @@ def run_day(st: dict, universe: list[dict], data: dict, today: str, vol_adj: flo
                    "pnl_inr": net, "ret_pct": ret_pct, "nifty_entry": pos.nifty_entry, "nifty_exit": nifty_now,
                    "nifty_ret_pct": nret, "hedged_ret_pct": hedged, "regime_above200": pos.regime_above200,
                    "volx": pos.volx, "kronos_dir": pos.kronos_dir, "kronos_conf": pos.kronos_conf,
+                   "contract": (pos.contract or {}).get("symbol"), "fut_entry": pos.fut_entry, "fut_exit": fut_px if pos.contract else None,
+                   "rolls": pos.rolls, "carry_gross_inr": pos.carry_gross, "carry_cost_inr": pos.carry_cost,
                    "risk_lots": pos.risk_lots, "pnl_risk_inr": net * pos.risk_lots,
                    "capital_rotated_date": pos.capital_rotated_date, "risk_rotated_date": pos.risk_rotated_date,
                    "cash_shares": pos.cash_shares, "pnl_cash_inr": cash_net, "cash_rotated_date": pos.cash_rotated_date}
@@ -522,11 +594,12 @@ def run_day(st: dict, universe: list[dict], data: dict, today: str, vol_adj: flo
             if cs.get("last_call_date") != today:
                 cs["margin_calls"] = cs.get("margin_calls", 0) + 1; cs["last_call_date"] = today
             log.warning("MARGIN CALL: capital account equity Rs%.0f < margin required Rs%.0f -- squaring off", ceq, cmg)
-            order = sorted(((_mrate(data, s) * data[s]["px"] * p["lot"], s) for s, p in st["positions"].items() if p.get("slot") and s in data), reverse=True)
+            order = sorted(((_mrate(data, s) * _fut(data, s, p) * p["lot"], s) for s, p in st["positions"].items() if p.get("slot") and s in data), reverse=True)
             for _, s_sym in order:
                 if cmg <= SQUAREOFF_TARGET * ceq:
                     break
-                _rotate_out(st, s_sym, "capital", data[s_sym]["px"], today, nifty_now, "MARGIN CALL", write_logs, events, event="MARGIN_SQUAREOFF")
+                _rotate_out(st, s_sym, "capital", data[s_sym]["px"], today, nifty_now, "MARGIN CALL", write_logs, events, event="MARGIN_SQUAREOFF",
+                            prices=data[s_sym].get("fut"))
                 ceq, cmg = _capital_account(st, data)
 
     # PASS 2: entries
@@ -554,11 +627,19 @@ def run_day(st: dict, universe: list[dict], data: dict, today: str, vol_adj: flo
     for side, book, bname in sides:
         for volx, sym, ev in sorted(cands[side], reverse=True):            # strongest volume first
             d = data[sym]
+            contract = d.get("new")
+            fpx = (d.get("fut") or {}).get(contract["key"]) if contract else None
+            if not fpx:
+                if "new" in d:
+                    log.warning("[%s] no futures price today: entered on the cash price, a contract is assigned on a later run", sym)
+                contract, fpx = None, None
+            lot = contract["lot"] if contract else lots[sym]
+            trade_px = fpx or d["px"]
             slot = False
             cap_victim = risk_victim = cash_victim = None
             if side == 1:
                 cap_eq, cap_margin = _capital_account(st, data)
-                new_margin = _mrate(data, sym) * d["px"] * lots[sym]
+                new_margin = _mrate(data, sym) * trade_px * lot
                 margin_ok = cap_margin + new_margin <= MARGIN_MAX_FRAC * cap_eq   # the Rs3.5L account must be able to carry it
                 slot = regime_ok and open_slots < MAX_SLOTS and margin_ok
                 if slot:
@@ -566,9 +647,11 @@ def run_day(st: dict, universe: list[dict], data: dict, today: str, vol_adj: flo
                 elif regime_ok and ROTATE_STALE:                           # no slot or no margin room: free one from the weakest stale holder
                     cap_victim = _stale_victim(st["positions"], data, today, "capital")
                     if cap_victim:
-                        vm = _mrate(data, cap_victim) * data[cap_victim]["px"] * st["positions"][cap_victim]["lot"]
+                        vp_ = st["positions"][cap_victim]
+                        vm = _mrate(data, cap_victim) * _fut(data, cap_victim, vp_) * vp_["lot"]
                         if cap_margin - vm + new_margin <= MARGIN_MAX_FRAC * cap_eq:
-                            _rotate_out(st, cap_victim, "capital", data[cap_victim]["px"], today, nifty_now, sym, write_logs, events)
+                            _rotate_out(st, cap_victim, "capital", data[cap_victim]["px"], today, nifty_now, sym, write_logs, events,
+                                        prices=data[cap_victim].get("fut"))
                             slot = True                                     # one out, one in: open_slots is unchanged
                         else:
                             cap_victim = None                               # freeing it would not make the margin fit
@@ -580,17 +663,18 @@ def run_day(st: dict, universe: list[dict], data: dict, today: str, vol_adj: flo
                     log.warning("[%s] Kronos read failed (logging only): %s", sym, e)
             risk_lots = 0
             if side == 1:                                                   # risk book: equal risk at the 2-ATR stop, capped by count and gross notional
-                want = max(1, int(round(RISK_PCT * RISK_CAPITAL / (STOP_ATR * ev["atr"] * lots[sym]))))
+                want = max(1, int(round(RISK_PCT * RISK_CAPITAL / (STOP_ATR * ev["atr"] * lot))))
                 open_risk = [p for p in st["positions"].values() if p.get("risk_lots", 0) > 0]
                 gross_now = sum(p["risk_lots"] * p["lot"] * p["entry_price"] for p in open_risk)
-                new_gross = want * lots[sym] * d["px"]
+                new_gross = want * lot * d["px"]
                 fits = len(open_risk) < RISK_MAX_POS and gross_now + new_gross <= RISK_MAX_GROSS * RISK_CAPITAL
                 if not fits and ROTATE_STALE:                               # a cap blocks the new position: try freeing room from the weakest stale risk holder
                     risk_victim = _stale_victim(st["positions"], data, today, "risk")
                     if risk_victim:
                         vp = st["positions"][risk_victim]; vg = vp["risk_lots"] * vp["lot"] * vp["entry_price"]
                         if len(open_risk) - 1 < RISK_MAX_POS and gross_now - vg + new_gross <= RISK_MAX_GROSS * RISK_CAPITAL:
-                            _rotate_out(st, risk_victim, "risk", data[risk_victim]["px"], today, nifty_now, sym, write_logs, events)
+                            _rotate_out(st, risk_victim, "risk", data[risk_victim]["px"], today, nifty_now, sym, write_logs, events,
+                                        prices=data[risk_victim].get("fut"))
                             fits = True
                         else:
                             risk_victim = None
@@ -611,9 +695,10 @@ def run_day(st: dict, universe: list[dict], data: dict, today: str, vol_adj: flo
                             cash_victim = None
                 if ca["n"] < CASH_SLOTS and shares >= 1:
                     cash_shares = shares
-            pos = StockPos(symbol=sym, entry_date=today, entry_price=d["px"], atr=ev["atr"], lot=lots[sym], slot=slot,
+            pos = StockPos(symbol=sym, entry_date=today, entry_price=d["px"], atr=ev["atr"], lot=lot, slot=slot,
                            volx=round(volx, 3), kronos_dir=kd, kronos_conf=(round(kc, 3) if kc is not None else None),
-                           side=side, nifty_entry=nifty_now, regime_above200=above200, risk_lots=risk_lots, hwm=d["px"], cash_shares=cash_shares)
+                           side=side, nifty_entry=nifty_now, regime_above200=above200, risk_lots=risk_lots, hwm=d["px"], cash_shares=cash_shares,
+                           contract=dict(contract) if contract else None, fut_entry=fpx, fut_last=fpx, entry_notional=(fpx * lot) if contract else None)
             book[sym] = asdict(pos)
             rec = {"event": "ENTRY", "book": bname, "symbol": sym, "direction": "LONG" if side == 1 else "SHORT",
                    "entry_date": today, "entry_price": d["px"], "atr": ev["atr"], "stop": d["px"] - side * STOP_ATR * ev["atr"],
@@ -623,7 +708,8 @@ def run_day(st: dict, universe: list[dict], data: dict, today: str, vol_adj: flo
                    "exit_rule": "trail4" if side == 1 else "channel10_30d",
                    "rotated_out_for_capital": cap_victim, "rotated_out_for_risk": risk_victim, "rotated_out_for_cash": cash_victim,
                    "cash_shares": cash_shares, "cash_notional": cash_shares * d["px"],
-                   "capital_margin_est": (_mrate(data, sym) * d["px"] * lots[sym]) if side == 1 else None, "margin_rate": _mrate(data, sym) if side == 1 else None,
+                   "contract": contract["symbol"] if contract else None, "expiry": contract["expiry"] if contract else None, "fut_entry": fpx,
+                   "capital_margin_est": (_mrate(data, sym) * trade_px * lot) if side == 1 else None, "margin_rate": _mrate(data, sym) if side == 1 else None,
                    "kronos_dir": kd, "kronos_conf": pos.kronos_conf,
                    "kronos_agrees": (kd == "LONG") if kd is not None else None}
             events.append(rec)
@@ -733,24 +819,20 @@ def refresh_universe():
 # ── Commands ──────────────────────────────────────────────────────────────────
 
 def load_margin_rates(data: dict) -> dict:
-    """{symbol: broker margin / notional} from the Upstox margin calculator: the near-month future, one lot, product D (carry-forward). Names it fails for keep MARGIN_RATE."""
+    """{symbol: broker margin / notional} from the Upstox margin calculator: the contract a new position would take, one lot, product D (carry-forward). Names it fails for keep MARGIN_RATE."""
     out = {}
     try:
-        m = json.loads(gzip.decompress(requests.get("https://assets.upstox.com/market-quote/instruments/exchange/NSE.json.gz", timeout=90).content))
-        today = datetime.now(IST).date(); fut = {}
-        for x in m:
-            s_ = x.get("underlying_symbol")
-            if x.get("segment") == "NSE_FO" and x.get("instrument_type") == "FUT" and s_ in data:
-                exp = datetime.fromtimestamp(x["expiry"] / 1000, IST).date()
-                if exp >= today and (s_ not in fut or exp < fut[s_][0]):
-                    fut[s_] = (exp, x["instrument_key"], int(x["lot_size"]))
-        for s_, (_, key, lot) in fut.items():
+        for s_, d_ in data.items():
+            c = d_.get("new")
+            if not c:
+                continue
+            key, lot = c["key"], c["lot"]
             try:
                 r = requests.post(f"{_BASE}/charges/margin", headers={**_headers(), "Content-Type": "application/json"}, timeout=15,
                                   json={"instruments": [{"instrument_key": key, "quantity": lot, "transaction_type": "BUY", "product": "D"}]})
-                d_ = (r.json().get("data") or {}) if r.status_code == 200 else {}
-                req = d_.get("required_margin") or d_.get("final_margin")
-                rate = float(req) / (data[s_]["px"] * lot) if req else None
+                j = (r.json().get("data") or {}) if r.status_code == 200 else {}
+                req = j.get("required_margin") or j.get("final_margin")
+                rate = float(req) / ((d_.get("fut") or {}).get(key, d_["px"]) * lot) if req else None
                 if rate and 0.05 <= rate <= 0.60:
                     out[s_] = rate
             except Exception:
@@ -782,6 +864,12 @@ def cmd_daily_run(dry: bool, use_kronos: bool):
         log.info("%d of %d quotes are not from today -- market closed / holiday; nothing to do", len(stale), len(universe))
         return
     log.info("data ok for %d stocks; stale %s; failed %s", len(data), stale, failed)
+    held = [p["contract"]["key"] for p in list(st["positions"].values()) + list(st["shorts"].values()) if p.get("contract")]
+    new_contracts, fut_prices = fc.market(list(data), held, today)
+    for s_, d_ in data.items():
+        d_["new"] = new_contracts.get(s_); d_["fut"] = fut_prices
+    log.info("contracts: %d of %d names have a tradable future with a price today",
+             sum(1 for d_ in data.values() if d_["new"] and d_["new"]["key"] in fut_prices), len(data))
     rates = load_margin_rates(data)
     for s_, r_ in rates.items():
         data[s_]["margin_rate"] = r_
@@ -841,6 +929,7 @@ def print_status(st: dict):
                 print(f"    {sym:<12} entry {p['entry_date']} @ {p['entry_price']:.2f}  stop {p['entry_price'] - sd * STOP_ATR * p['atr']:.2f}  "
                       f"lot {p['lot']}  {'CAPITAL' if p['slot'] else 'signal-only'}{'+RISK x' + str(p['risk_lots']) if p.get('risk_lots', 0) else ''}{'+CASH x' + str(p['cash_shares']) + ' sh' if p.get('cash_shares', 0) else ''}  volx {p['volx']:.2f}  "
                       f"NIFTY>200DMA {p.get('regime_above200')}  kronos {p['kronos_dir']}/{p['kronos_conf']}"
+                      + (f"  {p['contract']['symbol']} from {p['fut_entry']:.2f}" + (f" ({p['rolls']} roll)" if p.get("rolls") else "") if p.get("contract") else "")
                       + (f"  hwm {p['hwm']:.2f}" if p.get("hwm") and sd == 1 else "")
                       + (f"  [old exits would have closed {p['base_exit_date']} @ {p['base_exit_price']:.2f} ({p['base_exit_reason']})]" if p.get("base_exit_date") else "")
                       + (f"  [rotated out of CAPITAL {p['capital_rotated_date']}]" if p.get("capital_rotated_date") else "")

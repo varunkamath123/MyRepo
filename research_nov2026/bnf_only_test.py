@@ -39,6 +39,7 @@ SCEN = {"price": 0.0, "sig": ("NEUTRAL", 0.0, "kronos", 0.0, 0.0), "adx": 30.0, 
 _real_get_entry_price = pt.get_entry_price
 pt.get_context     = lambda inst, bars=150: real_df
 pt.get_entry_price = lambda inst, ctx: (SCEN["price"], "stub")
+pt.fc.market = lambda symbols, held, today: ({}, {})          # no contracts here: these scenarios are about the signal rules
 pt.get_signal      = lambda df, force_fallback=False: SCEN["sig"]
 pt.supertrend      = lambda df, period=10, multiplier=3.0: SCEN["st"]
 pt.compute_adx     = lambda df: SCEN["adx"]
