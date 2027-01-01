@@ -52,14 +52,15 @@ def main():
         spread = (ask - bid) / ((ask + bid) / 2) * 100 if bid and ask else 9.9
         gap = (px / ev["hi_in"] - 1) * 100                      # above (+) or below (-) the prior 20-day high
         rs = ((px / float(df["close"].iloc[-63]) - 1) - nifty_3m) * 100
-        stop_loss = sb.STOP_ATR * ev["atr"] * c["lot"]
+        atr = ev["atr"] or sb._atr_now(df, px, q[u["key"]].get("high"), q[u["key"]].get("low"))   # evaluate_entry only returns it for a signal
+        stop_loss = sb.STOP_ATR * atr * c["lot"]
         if not (px > sma50 and px > sma200 and spread <= 0.15 and stop_loss <= MAX_STOP_LOSS):
             continue
         tier = 1 if (gap > 0 and ev["volx"] >= sb.VOL_MULT) else 2 if gap > 0 else 3 if gap >= -2.0 else None
         if tier is None:
             continue
-        cand.append(dict(sym=s, tier=tier, px=px, gap=gap, volx=ev["volx"], rs=rs, atr=ev["atr"], lot=c["lot"], fut=fut[c["key"]], contract=c, spread=spread,
-                         stop=px - sb.STOP_ATR * ev["atr"], stop_loss=stop_loss, sector=SECTOR.get(s, s)))
+        cand.append(dict(sym=s, tier=tier, px=px, gap=gap, volx=ev["volx"], rs=rs, atr=atr, lot=c["lot"], fut=fut[c["key"]], contract=c, spread=spread,
+                         stop=px - sb.STOP_ATR * atr, stop_loss=stop_loss, sector=SECTOR.get(s, s)))
     cand.sort(key=lambda r: (r["tier"], -(r["volx"] if r["tier"] < 3 else r["rs"])))
     data = {r["sym"]: {"px": r["px"], "new": r["contract"], "fut": fut} for r in cand[:15]}
     rates = sb.load_margin_rates(data)
