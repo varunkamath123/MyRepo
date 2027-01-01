@@ -66,7 +66,7 @@ def _book_b():
     for r in recs:
         ev = r.get("event")
         if ev == "EXIT":
-            if r.get("book") == "short":
+            if r.get("book") in ("short", "short_shadow"):       # the book's name in the records is "short_shadow"
                 add("short_shadow", r, r["pnl_inr"], r["ret_pct"], r["exit_date"], r["exit_reason"]); continue
             add("signal", r, r["pnl_inr"], r["ret_pct"], r["exit_date"], r["exit_reason"])
             if r.get("slot"):
@@ -118,18 +118,20 @@ def main():
     led, opens, stats = _book_b()
     print("REALISED (closed, net of costs) vs OPEN (marked at the latest quote, gross); per-trade % = net P&L / entry notional")
     print(f"  {'ledger':<34}{'n':>4}{'win':>7}{'realised Rs':>12}{'mean%':>8}{'med%':>8}{'booked Rs':>12}{'open':>5}{'open Rs':>12}{'mean%':>8}{'total Rs':>12}")
-    line, ra = _row("Book A  BANKNIFTY/NIFTY (1 lot)", a_closed, a_open, base=pt.TOTAL_CAPITAL)
-    print(line)
-    chk = [("Book A", ra, a_state)]
-    for k, title, base in (("signal", "Book B signal (1 lot each, uncapped)", None), ("capital", "Book B CAPITAL account (futures)", sb.CAPITAL_ACCOUNT),
-                           ("cash", "Book B CASH account (shares)", sb.CASH_CAPITAL), ("risk", "Book B risk (1% risk sizing)", sb.RISK_CAPITAL),
-                           ("short_shadow", "Book B short shadow (no capital)", None)):
+    chk = [("Book A", sum(t["inr"] for t in a_closed), a_state)]
+    for k, title, base in (("capital", "CAPITAL account (futures)", sb.CAPITAL_ACCOUNT), ("signal", "Signal ledger (1 lot each, uncapped)", None)):
         line, r = _row(title, led[k], opens[k], base=base)
         print(line); chk.append((k, r, stats[k]["pnl_inr"]))
+    retired = {"BANKNIFTY forecast book": a_closed, "cash": led["cash"], "risk": led["risk"], "paper shorts": led["short_shadow"]}
+    print("  retired 1 Jan 2027, final realised net of costs: " + "   ".join(f"{k} Rs{sum(t['inr'] for t in v):+,.0f} ({len(v)} trades)" for k, v in retired.items()))
+    chk += [(k, sum(t["inr"] for t in led[k]), stats[k]["pnl_inr"]) for k in ("cash", "risk", "short_shadow")]
+    still = [t["name"] for v in (a_open, opens["cash"], opens["risk"], opens["short_shadow"]) for t in v]
+    if still:
+        print(f"  WARNING: a retired book still has open positions: {', '.join(still)}")
     print("\n  cross-check, realised from the trade records vs the running totals in the state files: "
           + "; ".join(f"{k} {'ok' if abs(r - s) < 1 else f'MISMATCH {r:+,.0f} vs {s:+,.0f}'}" for k, r, s in chk))
     print("\nCLOSED TRADES (net of costs)")
-    for title, closed in [("Book A", a_closed)] + [(f"Book B {k}", led[k]) for k in ("signal", "capital", "cash", "risk", "short_shadow")]:
+    for title, closed in [("capital account", led["capital"]), ("signal ledger", led["signal"])]:
         if not closed:
             print(f"  {title}: none"); continue
         print(f"  {title}:")

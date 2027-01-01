@@ -8,6 +8,7 @@ import pandas as pd
 import stock_book as sb
 assert sb.__file__.startswith("/opt/kronos_bot/research/stage_stock"), sb.__file__
 logging.disable(logging.CRITICAL)
+sb.CASH_ON = sb.RISK_ON = sb.SHORTS_ON = True          # retired on 1 Jan 2027; their code paths are still tested here
 
 T = Path("/tmp/stock_book_test"); T.mkdir(exist_ok=True)
 sb.STATE_FILE, sb.TRADES_LOG, sb.SIGNALS_LOG, sb.ACCOUNT_LOG = T / "state.json", T / "trades.jsonl", T / "signals.jsonl", T / "account.jsonl"

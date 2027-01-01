@@ -10,6 +10,7 @@ import futures_contracts as fc
 import stock_book as sb
 
 logging.disable(logging.CRITICAL)
+sb.CASH_ON = sb.RISK_ON = sb.SHORTS_ON = True          # the retired books' code paths are still tested; C7 tests the switches off
 T = Path(tempfile.mkdtemp())
 sb.STATE_FILE, sb.TRADES_LOG, sb.SIGNALS_LOG, sb.ACCOUNT_LOG = T / "state.json", T / "trades.jsonl", T / "signals.jsonl", T / "account.jsonl"
 results = []
@@ -137,6 +138,16 @@ check("exit with no contract quote: booked at the last seen contract price", x i
 st = fresh(); st["positions"]["AAA"] = held()
 sb.run_day(st, UNI, {}, "2027-01-06", vol_adj=1.0)
 check("no data for a name: marked at the last seen contract price", near(st["account"]["capital"]["equity"], 350_000))
+
+print("C7: retired books take no new positions")
+sb.CASH_ON = sb.RISK_ON = sb.SHORTS_ON = False
+st = fresh()
+sb.run_day(st, UNI, data(102.0, JAN, {"JAN": 102.5}, vol=2000.0), "2027-01-05", vol_adj=1.0)
+p = st["positions"]["AAA"]
+check("a long signal: capital and signal only, no shares and no risk lots", p["slot"] and p["cash_shares"] == 0 and p["risk_lots"] == 0)
+st = fresh()
+sb.run_day(st, UNI, data(97.0, JAN, {"JAN": 97.5}, vol=2000.0), "2027-01-05", vol_adj=1.0)
+check("a short signal opens nothing", not st["shorts"] and not st["positions"])
 
 try:
     import paper_trader as pt

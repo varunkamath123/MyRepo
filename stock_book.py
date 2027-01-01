@@ -121,6 +121,8 @@ SIGNALS_LOG   = HERE / "stock_signals.jsonl"
 ACCOUNT_LOG   = HERE / "stock_account.jsonl"
 BOOKS         = ("signal", "capital", "short_shadow", "risk", "base_shadow", "cash")
 
+# Books retired by the user on 1 Jan 2027: no NEW positions (their history stays in the ledgers). Flip to True to revive; the tests do.
+CASH_ON = RISK_ON = SHORTS_ON = False
 CHANNEL_IN, CHANNEL_OUT = 20, 10      # Donchian entry window; exit window of the OLD (base / short-shadow) rules (completed sessions)
 VOL_AVG, VOL_MULT       = 20, 1.5     # volume expansion vs prior-20-session average
 ATR_N, STOP_ATR         = 14, 2.0     # initial stop = 2 ATR from entry
@@ -614,7 +616,7 @@ def run_day(st: dict, universe: list[dict], data: dict, today: str, vol_adj: flo
             continue
         evs = {}
         for side, book, bname in sides:
-            if sym in book or sym in exited[side]:
+            if sym in book or sym in exited[side] or (side == -1 and not SHORTS_ON):
                 continue
             ev = evaluate_entry(d["df"], d["px"], d["vol"], vol_adj, d.get("high"), d.get("low"), side=side)
             evs[side] = ev
@@ -665,7 +667,7 @@ def run_day(st: dict, universe: list[dict], data: dict, today: str, vol_adj: flo
                 except Exception as e:
                     log.warning("[%s] Kronos read failed (logging only): %s", sym, e)
             risk_lots = 0
-            if side == 1:                                                   # risk book: equal risk at the 2-ATR stop, capped by count and gross notional
+            if side == 1 and RISK_ON:                                       # risk book: equal risk at the 2-ATR stop, capped by count and gross notional
                 want = max(1, int(round(RISK_PCT * RISK_CAPITAL / (STOP_ATR * ev["atr"] * lot))))
                 open_risk = [p for p in st["positions"].values() if p.get("risk_lots", 0) > 0]
                 gross_now = sum(p["risk_lots"] * p["lot"] * p["entry_price"] for p in open_risk)
@@ -684,7 +686,7 @@ def run_day(st: dict, universe: list[dict], data: dict, today: str, vol_adj: flo
                 if fits:
                     risk_lots = want
             cash_shares = 0
-            if side == 1:                                                   # cash ledger: unleveraged, 5 x 20% of equity, priced on the cash stock
+            if side == 1 and CASH_ON:                                       # cash ledger: unleveraged, 5 x 20% of equity, priced on the cash stock
                 ca = _cash_account(st, data); shares = _cash_shares_for(ca, d["px"])
                 if (ca["n"] >= CASH_SLOTS or shares < 1) and ROTATE_STALE:  # full or short of cash: free room from the weakest stale cash holder, but only if it then fits
                     cash_victim = _stale_victim(st["positions"], data, today, "cash")
