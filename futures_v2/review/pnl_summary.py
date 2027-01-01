@@ -5,7 +5,9 @@
   - Book B futures ledgers: 0.10% of notional.
   - Cash ledger: 0.25%.
 - Open = positions marked at the latest quote, gross (the exit cost is paid when they close). Futures ledgers are marked on the
-  contract held and include legs already closed by rolls (net of their costs).
+  contract held.
+- Booked = contract months already closed by a roll on trades that are still open (net of their costs): realised money, as on a broker
+  statement. The trade itself is counted (n, win) only when it closes.
 - Per-trade % = net P&L / entry notional of the position in that ledger. For the Rs3.5L capital account it is also shown as % of the
   account.
 
@@ -50,8 +52,8 @@ def _book_a():
         except Exception:
             px = p.entry_price
         fq = fc.quotes([p.contract["key"]]) if p.contract else {}
-        g = pt.open_pnl(p, px, fq)
-        opens.append(dict(name=f"{inst} {p.direction}", inr=g, pct=g / (p.entry_notional or p.entry_price * p.lot_size) * 100))
+        g = pt.open_pnl(p, px, fq); rolled = p.carry_gross - p.carry_cost
+        opens.append(dict(name=f"{inst} {p.direction}", inr=g - rolled, rolled=rolled, pct=g / (p.entry_notional or p.entry_price * p.lot_size) * 100))
     return closed, opens, st.realised_pnl
 
 
@@ -83,28 +85,31 @@ def _book_b():
     fq = fc.quotes([p["contract"]["key"] for p in list(st["positions"].values()) + list(st["shorts"].values()) if p.get("contract")])
     for s, p in st["positions"].items():
         one = fc.open_gross(p, fc.price_of(p, fq, px[s])); ret = one / fc.notional(p) * 100          # futures ledgers: the contract held
-        opens["signal"].append(dict(name=s, inr=one, pct=ret))
+        rolled = (p.get("carry_gross") or 0.0) - (p.get("carry_cost") or 0.0); leg = one - rolled
+        opens["signal"].append(dict(name=s, inr=leg, rolled=rolled, pct=ret))
         if p.get("slot"):
-            opens["capital"].append(dict(name=s, inr=one, pct=ret))
+            opens["capital"].append(dict(name=s, inr=leg, rolled=rolled, pct=ret))
         if p.get("risk_lots", 0) > 0:
-            opens["risk"].append(dict(name=s, inr=one * p["risk_lots"], pct=ret))
+            opens["risk"].append(dict(name=s, inr=leg * p["risk_lots"], rolled=rolled * p["risk_lots"], pct=ret))
         if p.get("cash_shares", 0) > 0:                                                              # cash ledger: shares
             opens["cash"].append(dict(name=s, inr=(px[s] - p["entry_price"]) * p["cash_shares"], pct=(px[s] / p["entry_price"] - 1) * 100))
     for s, p in st["shorts"].items():
         one = fc.open_gross(p, fc.price_of(p, fq, px[s]), -1)
-        opens["short_shadow"].append(dict(name=s, inr=one, pct=one / fc.notional(p) * 100))
+        rolled = (p.get("carry_gross") or 0.0) - (p.get("carry_cost") or 0.0)
+        opens["short_shadow"].append(dict(name=s, inr=one - rolled, rolled=rolled, pct=one / fc.notional(p) * 100))
     return led, opens, st["stats"]
 
 
 def _row(name, closed, opens, base=None):
     n = len(closed); rinr = sum(t["inr"] for t in closed); oinr = sum(t["inr"] for t in opens)
     pcts = [t["pct"] for t in closed]
+    binr = sum(t.get("rolled", 0.0) for t in opens)
     cell = lambda v: f"{v:>+12,.0f}"
     s = (f"  {name:<34}{n:>4}{(sum(1 for t in closed if t['inr'] > 0) / n * 100 if n else 0):>6.0f}%{cell(rinr)}"
          f"{(statistics.mean(pcts) if n else 0):>+8.2f}{(statistics.median(pcts) if n else 0):>+8.2f}"
-         f"{len(opens):>5}{cell(oinr)}{(statistics.mean(t['pct'] for t in opens) if opens else 0):>+8.2f}{cell(rinr + oinr)}")
+         f"{cell(binr)}{len(opens):>5}{cell(oinr)}{(statistics.mean(t['pct'] for t in opens) if opens else 0):>+8.2f}{cell(rinr + binr + oinr)}")
     if base:
-        s += f"   (account Rs{base / 1e5:.1f}L: realised {rinr / base * 100:+.1f}%, open {oinr / base * 100:+.1f}%, equity Rs{base + rinr + oinr:,.0f})"
+        s += f"   (account Rs{base / 1e5:.1f}L: closed + booked {(rinr + binr) / base * 100:+.1f}%, open {oinr / base * 100:+.1f}%, equity Rs{base + rinr + binr + oinr:,.0f})"
     return s, rinr
 
 
@@ -112,7 +117,7 @@ def main():
     a_closed, a_open, a_state = _book_a()
     led, opens, stats = _book_b()
     print("REALISED (closed, net of costs) vs OPEN (marked at the latest quote, gross); per-trade % = net P&L / entry notional")
-    print(f"  {'ledger':<34}{'n':>4}{'win':>7}{'realised Rs':>12}{'mean%':>8}{'med%':>8}{'open':>5}{'open Rs':>12}{'mean%':>8}{'total Rs':>12}")
+    print(f"  {'ledger':<34}{'n':>4}{'win':>7}{'realised Rs':>12}{'mean%':>8}{'med%':>8}{'booked Rs':>12}{'open':>5}{'open Rs':>12}{'mean%':>8}{'total Rs':>12}")
     line, ra = _row("Book A  BANKNIFTY/NIFTY (1 lot)", a_closed, a_open, base=pt.TOTAL_CAPITAL)
     print(line)
     chk = [("Book A", ra, a_state)]

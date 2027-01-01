@@ -1,10 +1,11 @@
 """H47: does selling at +7% / +8% beat the live exits? Point-in-time NIFTY 50 members, 2015-2026 (H44's data and portfolio rule).
 Run on EC2:  cd /opt/kronos_bot/research && python pit_tp_lab.py"""
+import sys
 import numpy as np
 import pandas as pd
 import pit_lab as L
 
-LEVELS = (0.07, 0.08)
+LEVELS = tuple(float(x) for x in sys.argv[1:]) or (0.07, 0.08)     # extra levels on the command line are a robustness check, not a new choice
 
 
 def run_with(tp):
