@@ -35,6 +35,15 @@ Add a line whenever a pre-registered test FAILS (see `research/CLAUDE.md`).
   buyer still -2.0 vol pts (CI -3.4..-0.3); VIX above realised in 79% of windows. -> `bnf_breakout/research/garch_vrp_study.py`
 - **Adding bought options to the futures book** (futures_v2 H19, modelled prices): implied > realised in
   82% of months; buying pays that premium. (Modelled, not real premiums: weaker evidence.)
+- **bnf_breakout exit / level / structure battery** (Dec 22 2026, option-level replay 506 trades 2025-26, pre-registered,
+  13 variants): resting profit target +5..20% (worse on TRAIN, +10% TEST CI [-79,+210]); thesis-broken intrabar (worse
+  both halves); wider trail 2.5/3.5 ATR or hold once armed; dropping DAYH/DAYL (TEST -34/session); debit spreads 0.5%/1%
+  wide (significantly WORSE than naked, CI below 0). No variant profitable. Persistence after +X% flips sign between
+  2025 and 2026. Live-only looks: rv/iv >= 0.70 kept the worst trades; limit-at-mid saves ~Rs 40/trade and selects
+  losers past 60 s. -> `research/hypotheses/2026-12-22-bnf-exit-entry-structure-battery.md`
+- **bnf_breakout: strong-hot gate (prev rv >= 1.25x median) and/or a 1% ITM strike** (Jan 1 2027, option-level replay 2025-26,
+  pre-registered k=3): strong-hot -163/-403 Rs/trade vs -50/-87 (worse); ITM no change (-19, CI [-91,+63]); both -218/-483.
+  -> `research/hypotheses/2027-01-01-bnf-buying-lose-less.md`
 - **Long vol on a STRONG hot regime** (Dec 7 2026, NIFTY 2012-26, prev rv > 1.25x median, n=1098): realised/VIX-implied 0.871, CI 0.815..0.927. FAIL; the regime narrows the vol tax, never removes it. -> `research/hypotheses/2026-12-07-strong-hot-vol-tax.md` (script `bnf_breakout/research/strong_hot_vol_tax.py`)
 
 ## Index futures (NIFTY / BANKNIFTY)
