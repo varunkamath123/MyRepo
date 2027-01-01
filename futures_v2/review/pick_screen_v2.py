@@ -28,8 +28,14 @@ for k in fut: fut[k].sort()
 names = [s for s in uni if s in fut and len(fut[s]) > 1]
 q = sb.load_quotes([uni[s]["key"] for s in names] + [fut[s][1][1] for s in names])
 rows = []
+_now = datetime.now(IST); TODAY_ISO = _now.date().isoformat(); AFTER_CLOSE = (_now.hour, _now.minute) >= (15, 30); last_day = ""
 for s in names:
     df = sb.load_daily(uni[s]["key"], bars=260)
+    # the history API has no candle for today until tomorrow: after the close, take today's bar from the quote, or an evening run screens YESTERDAY (found Jan 1 2027)
+    t = q.get(uni[s]["key"])
+    if AFTER_CLOSE and t and t["fresh_date"] == TODAY_ISO and df["datetime"].iloc[-1].date().isoformat() < TODAY_ISO:
+        df = pd.concat([df, pd.DataFrame([{"datetime": pd.Timestamp(TODAY_ISO), "open": t["px"], "high": t["high"], "low": t["low"], "close": t["px"], "volume": t["vol"]}])], ignore_index=True)
+    last_day = max(last_day, df["datetime"].iloc[-1].date().isoformat())
     if len(df) < 210: continue
     c, h, v = df["close"].values, df["high"].values, df["volume"].values.astype(float)
     brk = c[-1] > h[-21:-1].max(); volx = v[-1] / v[-21:-1].mean() if v[-21:-1].mean() > 0 else 0
@@ -39,8 +45,9 @@ for s in names:
     rows.append(dict(sym=s, close=c[-1], prior_high=h[-21:-1].max(), over=(c[-1] / h[-21:-1].max() - 1) * 100, volx=volx, a50=a50, a200=a200, prem=prem, fvol=(fq or {}).get("vol", 0), contract=fut[s][1][2], lot=fut[s][1][3], exp=fut[s][1][0]))
 R = pd.DataFrame(rows)
 P = R[(R.over > 0) & (R.volx >= 1.5) & R.a50 & R.a200 & R.prem.notna()].sort_values("prem")
+print(f"closes screened: {last_day}")
 print(f"{len(R)} F&O names in the NIFTY 100; {int(((R.over > 0) & (R.volx >= 1.5)).sum())} are confirmed breakouts on >= 1.5x volume; {len(P)} also above the 50- and 200-DMA with a quoted next-month future\n")
-print(f"  {'rank':<5}{'symbol':<12}{'close':>10}{'prior 20d high':>15}{'over high%':>11}{'volx':>6}{'Jan fut premium%':>17} {'Jan contract':<26}{'lot':>6}{'fut vol':>10}")
+print(f"  {'rank':<5}{'symbol':<12}{'close':>10}{'prior 20d high':>15}{'over high%':>11}{'volx':>6}{'next-month prem%':>17} {'next-month contract':<26}{'lot':>6}{'fut vol':>10}")
 for i, (_, r) in enumerate(P.iterrows(), 1):
     print(f"  {i:<5}{r.sym:<12}{r.close:>10,.1f}{r.prior_high:>15,.1f}{r.over:>+11.2f}{r.volx:>6.2f}{r.prem:>+17.2f} {r.contract:<25}{r.lot:>6}{r.fvol:>10,.0f}")
 print("\nPICK (lowest next-month premium among the qualifiers): " + (P.iloc[0].sym if len(P) else "none qualifies -> fallback RELIANCE"))
