@@ -13,13 +13,13 @@ SECTOR = {"APOLLOHOSP": "Healthcare", "MAXHEALTH": "Healthcare", "AXISBANK": "Ba
           "TRENT": "Retail", "ULTRACEMCO": "Cement", "TATASTEEL": "Metals"}
 
 st = sb._load_state(); uni = {u["symbol"]: u for u in sb._load_universe()}
-q = sb.load_quotes([uni[s]["key"] for s in set(st["positions"]) | set(st["shorts"])])
-fq = fc.quotes([p["contract"]["key"] for p in list(st["positions"].values()) + list(st["shorts"].values()) if p.get("contract")])
+q = sb.load_quotes([uni[s]["key"] for s in set(st["positions"]) | set(st["shorts"]) | set(st["capital_own"])])
+fq = fc.quotes([p["contract"]["key"] for p in list(st["positions"].values()) + list(st["shorts"].values()) + list(st["capital_own"].values()) if p.get("contract")])
 reg = sb.load_regime(); nifty_now = reg["nifty"] if reg else None
 print(f"NIFTY now {nifty_now:,.1f} (200-DMA {reg['sma200']:,.1f}); {len(st['positions'])} open longs, {len(st['shorts'])} open short-shadow; closed: signal {st['stats']['signal']['n']}, capital {st['stats']['capital']['n']}, risk {st['stats']['risk']['n']}, short shadow {st['stats']['short_shadow']['n']}\n")
 
 rows = []
-for side, book in ((1, st["positions"]), (-1, st["shorts"])):
+for side, book in ((1, st["positions"]), (1, st["capital_own"]), (-1, st["shorts"])):
     for sym, p in book.items():
         pos = sb.StockPos(**p); px = q[uni[sym]["key"]]["px"]; df = sb.load_daily(uni[sym]["key"], bars=60)
         ret = side * (px / pos.entry_price - 1) * 100

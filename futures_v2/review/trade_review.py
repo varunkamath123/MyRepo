@@ -91,7 +91,7 @@ def section_stock_book():
     q = sb.load_quotes([u["key"] for u in uni.values()])
     nf = index_series("NIFTY"); nnow = float(nf.iloc[-1])
     rows = []
-    for book, d in (("long", st["positions"]), ("short", st["shorts"])):
+    for book, d in (("long", st["positions"]), ("cap", st["capital_own"]), ("short", st["shorts"])):
         for sym, p in d.items():
             px = q[uni[sym]["key"]]["px"]; sd = p.get("side", 1)
             ed = pd.Timestamp(p["entry_date"]); n0 = nf.asof(ed) if ed in nf.index else np.nan

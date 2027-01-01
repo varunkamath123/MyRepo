@@ -119,10 +119,14 @@ STATE_FILE    = HERE / "stock_state.json"
 TRADES_LOG    = HERE / "stock_trades.jsonl"
 SIGNALS_LOG   = HERE / "stock_signals.jsonl"
 ACCOUNT_LOG   = HERE / "stock_account.jsonl"
-BOOKS         = ("signal", "capital", "short_shadow", "risk", "base_shadow", "cash")
+BOOKS         = ("signal", "capital", "short_shadow", "risk", "base_shadow", "cash", "short_account")
 
-# Books retired by the user on 1 Jan 2027: no NEW positions (their history stays in the ledgers). Flip to True to revive; the tests do.
-CASH_ON = RISK_ON = SHORTS_ON = False
+# Retired by the user on 1 Jan 2027: the cash and risk ledgers take no NEW positions (their history stays). The tests switch them back on.
+CASH_ON = RISK_ON = False
+# Later that day the short side came back as an account with money behind it, run like the capital account: own cash, slots, margin limit, square-off.
+SHORTS_ON     = True
+SHORT_CAPITAL = 350_000
+SHORT_SLOTS   = 3
 CHANNEL_IN, CHANNEL_OUT = 20, 10      # Donchian entry window; exit window of the OLD (base / short-shadow) rules (completed sessions)
 VOL_AVG, VOL_MULT       = 20, 1.5     # volume expansion vs prior-20-session average
 ATR_N, STOP_ATR         = 14, 2.0     # initial stop = 2 ATR from entry
@@ -195,6 +199,7 @@ def _load_state() -> dict:
     st = json.loads(STATE_FILE.read_text()) if STATE_FILE.exists() else {}
     st.setdefault("positions", {})
     st.setdefault("shorts", {})
+    st.setdefault("capital_own", {})
     st.setdefault("stats", {})
     for k in BOOKS:
         st["stats"].setdefault(k, _empty_stats())
@@ -324,7 +329,9 @@ def _rotate_out(st: dict, sym: str, ledger: str, px: float, today: str, nifty_no
                 write_logs: bool, events: list, event: str = "ROTATE_OUT", prices: Optional[dict] = None) -> None:
     """Close the position in ONE ledger ('capital' or 'risk') at today's price to free its slot for `replaced_by`.  The position stays open in the signal ledger
     (the unrotated control) and keeps running under the trail; the ledger's P&L is booked here, so its later exit must not book it again (slot / risk_lots are cleared)."""
-    p = st["positions"][sym]; pos = StockPos(**p)
+    own = st.get("capital_own") or {}
+    mine = ledger == "capital" and sym in own                # the capital account's own record (the signal ledger held the name already)
+    p = own[sym] if mine else st["positions"][sym]; pos = StockPos(**p)
     if ledger == "cash":                                     # cash ledger: shares of the cash stock, delivery costs
         qty, mult, cpct = pos.cash_shares, 1, CASH_COST_PCT
     else:                                                    # futures ledgers: one lot (x risk lots for the risk ledger)
@@ -349,7 +356,9 @@ def _rotate_out(st: dict, sym: str, ledger: str, px: float, today: str, nifty_no
         s_["user_closed"] = s_.get("user_closed", 0) + 1
     else:
         s_["squared_off"] = s_.get("squared_off", 0) + 1
-    if ledger == "capital":
+    if mine:
+        del own[sym]                                         # nothing else holds this record
+    elif ledger == "capital":
         p["slot"] = False; p["capital_rotated_date"] = today
     elif ledger == "cash":
         p["cash_shares"] = 0; p["cash_rotated_date"] = today
@@ -359,7 +368,7 @@ def _rotate_out(st: dict, sym: str, ledger: str, px: float, today: str, nifty_no
     rec = {"event": event, "book": ledger, "symbol": sym, "direction": "LONG", "entry_date": pos.entry_date, "entry_price": pos.entry_price,
            "rotate_date": today, "rotate_price": px, "fut_price": fut_px, "contract": (pos.contract or {}).get("symbol"), "replaced_by": replaced_by, "calendar_days_held": held, "ret_pct": ret_pct, "pnl_inr": net,
            "pnl_ledger_inr": net * mult, "lots": mult, "qty": qty, "hedged_ret_pct": hedged, "peak_ret_pct": ((p.get("hwm") or pos.entry_price) / pos.entry_price - 1) * 100,
-           "still_open_in_signal_ledger": True}
+           "still_open_in_signal_ledger": sym in st["positions"]}
     events.append(rec)
     if write_logs:
         _append(TRADES_LOG, rec)
@@ -420,14 +429,52 @@ def _roll_if_due(p: dict, d: dict, side: int, today: str, sym: str, book: str, w
     log.info("[%s] ROLL %s @ %.2f -> %s @ %.2f (closed leg INR %+.0f net of cost)", sym, c["symbol"], old_px, nxt["symbol"], new_px, leg_net)
 
 
+def _capital_holdings(st: dict) -> dict:
+    """{symbol: position} the capital account holds: the signal-ledger records it shares (slot=True: both made the identical trade) plus its own
+    records, for names the signal ledger already held when the capital account bought them."""
+    out = {s: p for s, p in st["positions"].items() if p.get("slot")}
+    out.update(st.get("capital_own") or {})
+    return out
+
+
 def _capital_account(st: dict, data: dict) -> tuple:
     """(equity, margin used) of the capital ledger run as a real CAPITAL_ACCOUNT: equity = account + realised ledger P&L + open P&L marked at today's price;
     margin = MARGIN_RATE x the notional of the positions holding a capital slot."""
     eq = CAPITAL_ACCOUNT + st["stats"]["capital"]["pnl_inr"]; margin = 0.0
-    for sym, p in st["positions"].items():
-        if p.get("slot"):
-            px = _fut(data, sym, p); eq += fc.open_gross(p, px); margin += _mrate(data, sym) * px * p["lot"]
+    for sym, p in _capital_holdings(st).items():
+        px = _fut(data, sym, p); eq += fc.open_gross(p, px); margin += _mrate(data, sym) * px * p["lot"]
     return eq, margin
+
+
+def _short_account(st: dict, data: dict) -> tuple:
+    """(equity, margin used) of the short account: SHORT_CAPITAL + realised + open P&L; every position in st["shorts"] belongs to it."""
+    eq = SHORT_CAPITAL + st["stats"]["short_account"]["pnl_inr"]; margin = 0.0
+    for sym, p in st["shorts"].items():
+        px = _fut(data, sym, p); eq += fc.open_gross(p, px, -1); margin += _mrate(data, sym) * px * p["lot"]
+    return eq, margin
+
+
+def _square_off_short(st: dict, sym: str, d: dict, today: str, nifty_now: Optional[float], write_logs: bool, events: list) -> None:
+    """A margin call closes a short: booked in the short account like any other exit."""
+    p = st["shorts"][sym]; pos = StockPos(**p)
+    fut_px = fc.price_of(p, d.get("fut"), d["px"])
+    gross, cost, net = fc.close_out(p, fut_px, -1, COST_PCT * fc.leg_entry(p) * pos.lot)
+    ret_pct = net / fc.notional(p) * 100
+    nret = ((nifty_now / pos.nifty_entry - 1) * 100) if (nifty_now and pos.nifty_entry) else None
+    hedged = (ret_pct + nret - HEDGE_COST_PCT * 100) if nret is not None else None
+    s_ = st["stats"]["short_account"]
+    s_["n"] += 1; s_["wins"] += 1 if net > 0 else 0
+    s_["pnl_inr"] += net; s_["cost_inr"] += cost; s_["sum_ret_pct"] += ret_pct; s_["sum_hedged_pct"] += hedged if hedged is not None else 0.0
+    s_["squared_off"] = s_.get("squared_off", 0) + 1
+    rec = {"event": "EXIT", "book": "short_account", "symbol": sym, "direction": "SHORT", "entry_date": pos.entry_date, "entry_price": pos.entry_price,
+           "exit_date": today, "exit_price": d["px"], "exit_reason": "MARGIN_SQUAREOFF", "lot": pos.lot, "slot": True, "pnl_gross_inr": gross, "cost_inr": cost,
+           "pnl_inr": net, "ret_pct": ret_pct, "nifty_entry": pos.nifty_entry, "nifty_exit": nifty_now, "nifty_ret_pct": nret, "hedged_ret_pct": hedged,
+           "contract": (pos.contract or {}).get("symbol"), "fut_entry": pos.fut_entry, "fut_exit": fut_px if pos.contract else None, "rolls": pos.rolls}
+    events.append(rec)
+    if write_logs:
+        _append(TRADES_LOG, rec)
+    del st["shorts"][sym]
+    log.warning("[%s] SHORT squared off by a margin call @ %.2f, net INR %+.0f", sym, fut_px, net)
 
 
 def _risk_account(st: dict, data: dict) -> tuple:
@@ -485,10 +532,11 @@ def run_day(st: dict, universe: list[dict], data: dict, today: str, vol_adj: flo
     lots = {u["symbol"]: u["lot"] for u in universe}
     nifty_now = regime["nifty"] if regime else None
     above200 = regime["above200"] if regime else None
-    sides = ((1, st["positions"], "long"), (-1, st["shorts"], "short_shadow"))
+    st.setdefault("capital_own", {})
+    sides = ((1, st["positions"], "long"), (1, st["capital_own"], "capital"), (-1, st["shorts"], "short_account"))
 
-    # PASS 1: exits (long book and short shadow)
-    exited = {1: set(), -1: set()}
+    # PASS 1: exits (signal ledger, the capital account's own records, the short account)
+    exited = {"long": set(), "capital": set(), "short_account": set()}
     for side, book, bname in sides:
         for sym in list(book.keys()):
             d = data.get(sym)
@@ -505,7 +553,7 @@ def run_day(st: dict, universe: list[dict], data: dict, today: str, vol_adj: flo
             base_reason = None
             if side == 1:
                 book[sym]["hwm"] = _hwm(pos, d["df"], d["px"])                      # persist the high-water mark every run
-                if pos.base_exit_date is None:
+                if pos.base_exit_date is None and bname == "long":
                     base_reason = check_exit_base(pos, d["df"], d["px"])           # what the OLD exits would do on this position
                     if base_reason and not reason:                                  # old rules would be out, the trail holds: record the paper exit
                         bn = fc.close_out(book[sym], _fut(data, sym, book[sym]), 1, COST_PCT * fc.leg_entry(book[sym]) * pos.lot)[2]
@@ -530,7 +578,7 @@ def run_day(st: dict, universe: list[dict], data: dict, today: str, vol_adj: flo
             nret = ((nifty_now / pos.nifty_entry - 1) * 100) if (nifty_now and pos.nifty_entry) else None
             hedged = (ret_pct - side * nret - HEDGE_COST_PCT * 100) if nret is not None else None
             base = None
-            if side == 1:                                                           # paired outcome of the OLD exits on this same entry
+            if bname == "long":                                                     # paired outcome of the OLD exits on this same entry
                 if pos.base_exit_date is not None:
                     bdate, bpx, breason = pos.base_exit_date, pos.base_exit_price, pos.base_exit_reason
                 elif base_reason:
@@ -550,7 +598,7 @@ def run_day(st: dict, universe: list[dict], data: dict, today: str, vol_adj: flo
                 base = {"base_exit_date": bdate, "base_exit_price": bpx, "base_exit_reason": breason, "base_ret_pct": bret,
                         "base_pnl_inr": bnet, "paired_gain_pct": ret_pct - bret, "paired_gain_inr": net - bnet,
                         "hwm": book[sym]["hwm"], "peak_ret_pct": (book[sym]["hwm"] / pos.entry_price - 1) * 100}
-            for bk in (("signal",) + (("capital",) if pos.slot else ())) if side == 1 else ("short_shadow",):
+            for bk in (("signal",) + (("capital",) if pos.slot else ())) if bname == "long" else (bname,):
                 s_ = st["stats"][bk]
                 s_["n"] += 1; s_["wins"] += 1 if net > 0 else 0
                 s_["pnl_inr"] += net; s_["cost_inr"] += cost; s_["sum_ret_pct"] += ret_pct
@@ -585,10 +633,12 @@ def run_day(st: dict, universe: list[dict], data: dict, today: str, vol_adj: flo
             if write_logs:
                 _append(TRADES_LOG, rec)
             log.info("[%s] %sEXIT %s @ %.2f  %s  net INR %+.0f (%+.2f%%, hedged %s)  slot=%s  [held from %s]",
-                     sym, "SHADOW " if side == -1 else "", rec["direction"], d["px"], reason, net, ret_pct,
+                     sym, {"capital": "CAPITAL ", "short_account": "SHORT "}.get(bname, ""), rec["direction"], d["px"], reason, net, ret_pct,
                      f"{hedged:+.2f}%" if hedged is not None else "n/a", pos.slot, pos.entry_date)
             del book[sym]
-            exited[side].add(sym)
+            exited[bname].add(sym)
+            if bname == "long" and pos.slot:
+                exited["capital"].add(sym)
 
     # MARGIN CALL (behave like a real broker): the Rs3.5L capital account is marked at today's prices; equity below the margin required = square off,
     # largest margin first, until margin used <= SQUAREOFF_TARGET x equity.  The position leaves the CAPITAL ledger only (it stays in the signal ledger).
@@ -599,13 +649,26 @@ def run_day(st: dict, universe: list[dict], data: dict, today: str, vol_adj: flo
             if cs.get("last_call_date") != today:
                 cs["margin_calls"] = cs.get("margin_calls", 0) + 1; cs["last_call_date"] = today
             log.warning("MARGIN CALL: capital account equity Rs%.0f < margin required Rs%.0f -- squaring off", ceq, cmg)
-            order = sorted(((_mrate(data, s) * _fut(data, s, p) * p["lot"], s) for s, p in st["positions"].items() if p.get("slot") and s in data), reverse=True)
+            order = sorted(((_mrate(data, s) * _fut(data, s, p) * p["lot"], s) for s, p in _capital_holdings(st).items() if s in data), reverse=True)
             for _, s_sym in order:
                 if cmg <= SQUAREOFF_TARGET * ceq:
                     break
                 _rotate_out(st, s_sym, "capital", data[s_sym]["px"], today, nifty_now, "MARGIN CALL", write_logs, events, event="MARGIN_SQUAREOFF",
                             prices=data[s_sym].get("fut"))
                 ceq, cmg = _capital_account(st, data)
+        seq, smg = _short_account(st, data)
+        if seq < smg:
+            cs = st["stats"]["short_account"]
+            if cs.get("last_call_date") != today:
+                cs["margin_calls"] = cs.get("margin_calls", 0) + 1; cs["last_call_date"] = today
+            log.warning("MARGIN CALL: short account equity Rs%.0f < margin required Rs%.0f -- squaring off", seq, smg)
+            order = sorted(((_mrate(data, s) * _fut(data, s, p) * p["lot"], s) for s, p in st["shorts"].items() if s in data), reverse=True)
+            for _, s_sym in order:
+                if smg <= SQUAREOFF_TARGET * seq:
+                    break
+                _square_off_short(st, s_sym, data[s_sym], today, nifty_now, write_logs, events)
+                exited["short_account"].add(s_sym)
+                seq, smg = _short_account(st, data)
 
     # PASS 2: entries
     cands = {1: [], -1: []}
@@ -615,8 +678,11 @@ def run_day(st: dict, universe: list[dict], data: dict, today: str, vol_adj: flo
         if d is None:
             continue
         evs = {}
-        for side, book, bname in sides:
-            if sym in book or sym in exited[side] or (side == -1 and not SHORTS_ON):
+        held_by_capital = sym in _capital_holdings(st)
+        wanted = {1: (sym not in st["positions"] and sym not in exited["long"]) or (not held_by_capital and sym not in exited["capital"]),
+                  -1: SHORTS_ON and sym not in st["shorts"] and sym not in exited["short_account"]}
+        for side in (1, -1):
+            if not wanted[side]:
                 continue
             ev = evaluate_entry(d["df"], d["px"], d["vol"], vol_adj, d.get("high"), d.get("low"), side=side)
             evs[side] = ev
@@ -627,9 +693,9 @@ def run_day(st: dict, universe: list[dict], data: dict, today: str, vol_adj: flo
             _append(SIGNALS_LOG, {"date": today, "symbol": sym, "price": d["px"], "hi20": e1["hi_in"], "lo20": e1["lo_in"],
                                   "volx": round(e1["volx"], 3), "volx_raw": round(e1["volx_raw"], 3),
                                   "long_signal": bool(evs.get(1) and evs[1]["signal"]), "short_signal": bool(evs.get(-1) and evs[-1]["signal"])})
-    open_slots = sum(1 for p in st["positions"].values() if p["slot"])
+    open_slots = len(_capital_holdings(st))
     regime_ok = not (REGIME_FILTER and above200 is False)
-    for side, book, bname in sides:
+    for side in (1, -1):
         for volx, sym, ev in sorted(cands[side], reverse=True):            # strongest volume first
             d = data[sym]
             contract = d.get("new")
@@ -642,7 +708,10 @@ def run_day(st: dict, universe: list[dict], data: dict, today: str, vol_adj: flo
             trade_px = fpx or d["px"]
             slot = False
             cap_victim = risk_victim = cash_victim = None
-            if side == 1:
+            to_signal = side == 1 and sym not in st["positions"] and sym not in exited["long"]
+            capital_may = side == 1 and sym not in _capital_holdings(st) and sym not in exited["capital"]
+            if capital_may:
+                holdings = _capital_holdings(st)
                 cap_eq, cap_margin = _capital_account(st, data)
                 new_margin = _mrate(data, sym) * trade_px * lot
                 margin_ok = cap_margin + new_margin <= MARGIN_MAX_FRAC * cap_eq   # the Rs3.5L account must be able to carry it
@@ -650,9 +719,9 @@ def run_day(st: dict, universe: list[dict], data: dict, today: str, vol_adj: flo
                 if slot:
                     open_slots += 1
                 elif regime_ok and ROTATE_STALE:                           # no slot or no margin room: free one from the weakest stale holder
-                    cap_victim = _stale_victim(st["positions"], data, today, "capital")
+                    cap_victim = _stale_victim(holdings, data, today, "capital")
                     if cap_victim:
-                        vp_ = st["positions"][cap_victim]
+                        vp_ = holdings[cap_victim]
                         vm = _mrate(data, cap_victim) * _fut(data, cap_victim, vp_) * vp_["lot"]
                         if cap_margin - vm + new_margin <= MARGIN_MAX_FRAC * cap_eq:
                             _rotate_out(st, cap_victim, "capital", data[cap_victim]["px"], today, nifty_now, sym, write_logs, events,
@@ -660,14 +729,28 @@ def run_day(st: dict, universe: list[dict], data: dict, today: str, vol_adj: flo
                             slot = True                                     # one out, one in: open_slots is unchanged
                         else:
                             cap_victim = None                               # freeing it would not make the margin fit
+            if side == 1 and not to_signal and not slot:
+                if capital_may:
+                    log.info("[%s] capital account: long signal not taken (volx %.2f): %s", sym, volx,
+                             "NIFTY below its 200-DMA" if not regime_ok else "no free slot or not enough margin room")
+                continue                                                    # the signal ledger already holds the name
+            if side == -1:                                                  # the short account: slots and margin as for the capital account
+                sh_eq, sh_margin = _short_account(st, data)
+                need = _mrate(data, sym) * trade_px * lot
+                why = ("all %d slots are full" % SHORT_SLOTS if len(st["shorts"]) >= SHORT_SLOTS else
+                       "margin Rs%.0f does not fit" % need if sh_margin + need > MARGIN_MAX_FRAC * sh_eq else None)
+                if why:
+                    log.info("[%s] short account: signal not taken (volx %.2f): %s", sym, volx, why)
+                    continue
+                slot = True
             kd = kc = None
-            if side == 1 and kronos_fn is not None:
+            if to_signal and kronos_fn is not None:
                 try:
                     kd, kc = kronos_fn(d["df"])
                 except Exception as e:
                     log.warning("[%s] Kronos read failed (logging only): %s", sym, e)
             risk_lots = 0
-            if side == 1 and RISK_ON:                                       # risk book: equal risk at the 2-ATR stop, capped by count and gross notional
+            if to_signal and RISK_ON:                                         # risk book: equal risk at the 2-ATR stop, capped by count and gross notional
                 want = max(1, int(round(RISK_PCT * RISK_CAPITAL / (STOP_ATR * ev["atr"] * lot))))
                 open_risk = [p for p in st["positions"].values() if p.get("risk_lots", 0) > 0]
                 gross_now = sum(p["risk_lots"] * p["lot"] * p["entry_price"] for p in open_risk)
@@ -686,7 +769,7 @@ def run_day(st: dict, universe: list[dict], data: dict, today: str, vol_adj: flo
                 if fits:
                     risk_lots = want
             cash_shares = 0
-            if side == 1 and CASH_ON:                                       # cash ledger: unleveraged, 5 x 20% of equity, priced on the cash stock
+            if to_signal and CASH_ON:                                         # cash ledger: unleveraged, 5 x 20% of equity, priced on the cash stock
                 ca = _cash_account(st, data); shares = _cash_shares_for(ca, d["px"])
                 if (ca["n"] >= CASH_SLOTS or shares < 1) and ROTATE_STALE:  # full or short of cash: free room from the weakest stale cash holder, but only if it then fits
                     cash_victim = _stale_victim(st["positions"], data, today, "cash")
@@ -704,6 +787,8 @@ def run_day(st: dict, universe: list[dict], data: dict, today: str, vol_adj: flo
                            volx=round(volx, 3), kronos_dir=kd, kronos_conf=(round(kc, 3) if kc is not None else None),
                            side=side, nifty_entry=nifty_now, regime_above200=above200, risk_lots=risk_lots, hwm=d["px"], cash_shares=cash_shares,
                            contract=dict(contract) if contract else None, fut_entry=fpx, fut_last=fpx, entry_notional=(fpx * lot) if contract else None)
+            book, bname = ((st["shorts"], "short_account") if side == -1 else
+                           (st["positions"], "long") if to_signal else (st["capital_own"], "capital"))
             book[sym] = asdict(pos)
             rec = {"event": "ENTRY", "book": bname, "symbol": sym, "direction": "LONG" if side == 1 else "SHORT",
                    "entry_date": today, "entry_price": d["px"], "atr": ev["atr"], "stop": d["px"] - side * STOP_ATR * ev["atr"],
@@ -714,20 +799,21 @@ def run_day(st: dict, universe: list[dict], data: dict, today: str, vol_adj: flo
                    "rotated_out_for_capital": cap_victim, "rotated_out_for_risk": risk_victim, "rotated_out_for_cash": cash_victim,
                    "cash_shares": cash_shares, "cash_notional": cash_shares * d["px"],
                    "contract": contract["symbol"] if contract else None, "expiry": contract["expiry"] if contract else None, "fut_entry": fpx,
-                   "capital_margin_est": (_mrate(data, sym) * trade_px * lot) if side == 1 else None, "margin_rate": _mrate(data, sym) if side == 1 else None,
+                   "capital_margin_est": _mrate(data, sym) * trade_px * lot, "margin_rate": _mrate(data, sym),
                    "kronos_dir": kd, "kronos_conf": pos.kronos_conf,
                    "kronos_agrees": (kd == "LONG") if kd is not None else None}
             events.append(rec)
             if write_logs:
                 _append(TRADES_LOG, rec)
             log.info("[%s] %sENTRY %s @ %.2f  volx=%.2f  stop=%.2f  lot=%d  slot=%s  risk_lots=%d%s  kronos=%s/%s",
-                     sym, "SHADOW " if side == -1 else "", rec["direction"], d["px"], volx, rec["stop"], pos.lot, slot, risk_lots,
+                     sym, {"capital": "CAPITAL ", "short_account": "SHORT "}.get(bname, ""), rec["direction"], d["px"], volx, rec["stop"], pos.lot, slot, risk_lots,
                      " (regime below 200-DMA: signal book only)" if rec["capital_blocked_by_regime"] else "", kd, pos.kronos_conf)
     # end-of-run account snapshot: equity, margin used and any shortfall for the capital account, the unleveraged cash ledger and the risk ledger
-    ceq, cmg = _capital_account(st, data); ca = _cash_account(st, data); req, rmg = _risk_account(st, data)
+    ceq, cmg = _capital_account(st, data); ca = _cash_account(st, data); req, rmg = _risk_account(st, data); seq, smg = _short_account(st, data)
     snap = {"date": today,
             "capital": {"equity": ceq, "margin_used": cmg, "margin_pct_of_equity": (cmg / ceq * 100) if ceq > 0 else None, "shortfall": ceq < cmg,
-                        "positions": sum(1 for p in st["positions"].values() if p.get("slot"))},
+                        "positions": len(_capital_holdings(st))},
+            "short": {"equity": seq, "margin_used": smg, "margin_pct_of_equity": (smg / seq * 100) if seq > 0 else None, "shortfall": seq < smg, "positions": len(st["shorts"])},
             "cash": {"equity": ca["equity"], "invested": ca["invested"], "free": ca["free"], "positions": ca["n"]},
             "risk": {"equity": req, "margin_used": rmg, "margin_pct_of_equity": (rmg / req * 100) if req > 0 else None}}
     st["account"] = snap
@@ -869,7 +955,7 @@ def cmd_daily_run(dry: bool, use_kronos: bool):
         log.info("%d of %d quotes are not from today -- market closed / holiday; nothing to do", len(stale), len(universe))
         return
     log.info("data ok for %d stocks; stale %s; failed %s", len(data), stale, failed)
-    held = [p["contract"]["key"] for p in list(st["positions"].values()) + list(st["shorts"].values()) if p.get("contract")]
+    held = [p["contract"]["key"] for p in list(st["positions"].values()) + list(st["shorts"].values()) + list(st["capital_own"].values()) if p.get("contract")]
     new_contracts, fut_prices = fc.market(list(data), held, today)
     for s_, d_ in data.items():
         d_["new"] = new_contracts.get(s_); d_["fut"] = fut_prices
@@ -902,7 +988,7 @@ def print_status(st: dict):
     print(f"{chr(10)}{sep}{chr(10)}  STOCK BOOK (NIFTY 50, breakout + volume)  |  paper, 1 lot each{chr(10)}{sep}")
     for name, key in (("SIGNAL BOOK  long, uncapped, any regime", "signal"),
                       (f"CAPITAL BOOK long, max {MAX_SLOTS} open, NIFTY > 200-DMA", "capital"),
-                      ("SHORT SHADOW mirrored shorts, no capital", "short_shadow"),
+                      (f"SHORT ACCOUNT futures, max {SHORT_SLOTS} open, Rs{SHORT_CAPITAL/1e5:.1f}L", "short_account"),
                       (f"RISK BOOK equal-risk sizing, max {RISK_MAX_POS}, Rs{RISK_CAPITAL/1e5:.0f}L", "risk"),
                       ("BASE-EXIT SHADOW same entries, OLD exits (paired with the signal book)", "base_shadow"),
                       (f"CASH BOOK unleveraged, {CASH_SLOTS} x {CASH_WEIGHT:.0%} of Rs{CASH_CAPITAL/1e5:.1f}L, cash prices", "cash")):
@@ -924,15 +1010,20 @@ def print_status(st: dict):
         print(f"    capital account Rs{CAPITAL_ACCOUNT/1e5:.1f}L: equity Rs{c['equity']:,.0f}, margin used Rs{c['margin_used']:,.0f} ({(c['margin_pct_of_equity'] or 0):.0f}% of equity, entry limit {MARGIN_MAX_FRAC:.0%}), "
               f"{c['positions']} positions" + ("  ** MARGIN SHORTFALL: equity below margin **" if c["shortfall"] else "")
               + (f"; shortfall days so far {st['stats']['capital'].get('shortfall_days', 0)}" if st["stats"]["capital"].get("shortfall_days") else ""))
+        h = a.get("short")
+        if h:
+            print(f"    short account   Rs{SHORT_CAPITAL/1e5:.1f}L: equity Rs{h['equity']:,.0f}, margin used Rs{h['margin_used']:,.0f} ({(h['margin_pct_of_equity'] or 0):.0f}% of equity, "
+                  f"entry limit {MARGIN_MAX_FRAC:.0%}), {h['positions']} positions" + ("  ** MARGIN SHORTFALL **" if h["shortfall"] else ""))
         print(f"    cash account    Rs{CASH_CAPITAL/1e5:.1f}L: equity Rs{k['equity']:,.0f} ({(k['equity'] / CASH_CAPITAL - 1) * 100:+.1f}%), invested Rs{k['invested']:,.0f} ({k['invested'] / max(k['equity'], 1) * 100:.0f}%), free cash Rs{k['free']:,.0f}, {k['positions']} of {CASH_SLOTS} positions")
         print(f"    risk account    Rs{RISK_CAPITAL/1e5:.0f}L: equity Rs{r['equity']:,.0f}, margin used Rs{r['margin_used']:,.0f} ({(r['margin_pct_of_equity'] or 0):.0f}% of equity)")
-    for title, book in (("OPEN (long)", st["positions"]), ("OPEN (short shadow)", st["shorts"])):
+    for title, book in (("OPEN (long)", st["positions"]), ("OPEN (capital account, names the signal ledger already held)", st.get("capital_own") or {}),
+                        ("OPEN (short account)", st["shorts"])):
         if book:
             print(f"  {title}:")
             for sym, p in sorted(book.items()):
                 sd = p.get("side", 1)
                 print(f"    {sym:<12} entry {p['entry_date']} @ {p['entry_price']:.2f}  stop {p['entry_price'] - sd * STOP_ATR * p['atr']:.2f}  "
-                      f"lot {p['lot']}  {'CAPITAL' if p['slot'] else 'signal-only'}{'+RISK x' + str(p['risk_lots']) if p.get('risk_lots', 0) else ''}{'+CASH x' + str(p['cash_shares']) + ' sh' if p.get('cash_shares', 0) else ''}  volx {p['volx']:.2f}  "
+                      f"lot {p['lot']}  {'SHORT-ACCT' if sd == -1 else 'CAPITAL' if p['slot'] else 'signal-only'}{'+RISK x' + str(p['risk_lots']) if p.get('risk_lots', 0) else ''}{'+CASH x' + str(p['cash_shares']) + ' sh' if p.get('cash_shares', 0) else ''}  volx {p['volx']:.2f}  "
                       f"NIFTY>200DMA {p.get('regime_above200')}  kronos {p['kronos_dir']}/{p['kronos_conf']}"
                       + (f"  {p['contract']['symbol']} from {p['fut_entry']:.2f}" + (f" ({p['rolls']} roll)" if p.get("rolls") else "") if p.get("contract") else "")
                       + (f"  hwm {p['hwm']:.2f}" if p.get("hwm") and sd == 1 else "")
@@ -940,7 +1031,7 @@ def print_status(st: dict):
                       + (f"  [rotated out of CAPITAL {p['capital_rotated_date']}]" if p.get("capital_rotated_date") else "")
                       + (f"  [rotated out of RISK {p['risk_rotated_date']}]" if p.get("risk_rotated_date") else "")
                       + (f"  [rotated out of CASH {p['cash_rotated_date']}]" if p.get("cash_rotated_date") else ""))
-    if not st["positions"] and not st["shorts"]:
+    if not st["positions"] and not st["shorts"] and not st.get("capital_own"):
         print("  No open positions.")
     print(sep)
 

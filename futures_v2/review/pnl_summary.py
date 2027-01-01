@@ -59,7 +59,7 @@ def _book_a():
 
 def _book_b():
     recs = [json.loads(l) for l in open(sb.TRADES_LOG)]
-    led = {k: [] for k in ("signal", "capital", "risk", "cash", "short_shadow")}
+    led = {k: [] for k in ("signal", "capital", "risk", "cash", "short_shadow", "short_account")}
 
     def add(k, r, inr, pct, exit_date, reason):
         led[k].append(dict(name=r["symbol"], entry=r["entry_date"], exit=exit_date, reason=reason, inr=inr, pct=pct))
@@ -68,6 +68,8 @@ def _book_b():
         if ev == "EXIT":
             if r.get("book") in ("short", "short_shadow"):       # the book's name in the records is "short_shadow"
                 add("short_shadow", r, r["pnl_inr"], r["ret_pct"], r["exit_date"], r["exit_reason"]); continue
+            if r.get("book") in ("capital", "short_account"):     # the capital account's own records, and the short account
+                add(r["book"], r, r["pnl_inr"], r["ret_pct"], r["exit_date"], r["exit_reason"]); continue
             add("signal", r, r["pnl_inr"], r["ret_pct"], r["exit_date"], r["exit_reason"])
             if r.get("slot"):
                 add("capital", r, r["pnl_inr"], r["ret_pct"], r["exit_date"], r["exit_reason"])
@@ -78,11 +80,11 @@ def _book_b():
         elif ev in ("ROTATE_OUT", "MARGIN_SQUAREOFF", "USER_CLOSE"):
             add(r["book"], r, r["pnl_ledger_inr"], r["ret_pct"], r["rotate_date"], ev)
     st = sb._load_state(); uni = {u["symbol"]: u for u in sb._load_universe()}
-    syms = set(st["positions"]) | set(st["shorts"])
+    syms = set(st["positions"]) | set(st["shorts"]) | set(st["capital_own"])
     q = sb.load_quotes([uni[s]["key"] for s in syms]) if syms else {}
     px = {s: q[uni[s]["key"]]["px"] for s in syms}
     opens = {k: [] for k in led}
-    fq = fc.quotes([p["contract"]["key"] for p in list(st["positions"].values()) + list(st["shorts"].values()) if p.get("contract")])
+    fq = fc.quotes([p["contract"]["key"] for p in list(st["positions"].values()) + list(st["shorts"].values()) + list(st["capital_own"].values()) if p.get("contract")])
     for s, p in st["positions"].items():
         one = fc.open_gross(p, fc.price_of(p, fq, px[s])); ret = one / fc.notional(p) * 100          # futures ledgers: the contract held
         rolled = (p.get("carry_gross") or 0.0) - (p.get("carry_cost") or 0.0); leg = one - rolled
@@ -96,7 +98,11 @@ def _book_b():
     for s, p in st["shorts"].items():
         one = fc.open_gross(p, fc.price_of(p, fq, px[s]), -1)
         rolled = (p.get("carry_gross") or 0.0) - (p.get("carry_cost") or 0.0)
-        opens["short_shadow"].append(dict(name=s, inr=one - rolled, rolled=rolled, pct=one / fc.notional(p) * 100))
+        opens["short_account"].append(dict(name=s, inr=one - rolled, rolled=rolled, pct=one / fc.notional(p) * 100))
+    for s, p in st["capital_own"].items():
+        one = fc.open_gross(p, fc.price_of(p, fq, px[s]))
+        rolled = (p.get("carry_gross") or 0.0) - (p.get("carry_cost") or 0.0)
+        opens["capital"].append(dict(name=s, inr=one - rolled, rolled=rolled, pct=one / fc.notional(p) * 100))
     return led, opens, st["stats"]
 
 
@@ -119,7 +125,8 @@ def main():
     print("REALISED (closed, net of costs) vs OPEN (marked at the latest quote, gross); per-trade % = net P&L / entry notional")
     print(f"  {'ledger':<34}{'n':>4}{'win':>7}{'realised Rs':>12}{'mean%':>8}{'med%':>8}{'booked Rs':>12}{'open':>5}{'open Rs':>12}{'mean%':>8}{'total Rs':>12}")
     chk = [("Book A", sum(t["inr"] for t in a_closed), a_state)]
-    for k, title, base in (("capital", "CAPITAL account (futures)", sb.CAPITAL_ACCOUNT), ("signal", "Signal ledger (1 lot each, uncapped)", None)):
+    for k, title, base in (("capital", "CAPITAL account (futures)", sb.CAPITAL_ACCOUNT), ("short_account", "SHORT account (futures)", sb.SHORT_CAPITAL),
+                           ("signal", "Signal ledger (1 lot each, uncapped)", None)):
         line, r = _row(title, led[k], opens[k], base=base)
         print(line); chk.append((k, r, stats[k]["pnl_inr"]))
     retired = {"BANKNIFTY forecast book": a_closed, "cash": led["cash"], "risk": led["risk"], "paper shorts": led["short_shadow"]}
@@ -131,7 +138,7 @@ def main():
     print("\n  cross-check, realised from the trade records vs the running totals in the state files: "
           + "; ".join(f"{k} {'ok' if abs(r - s) < 1 else f'MISMATCH {r:+,.0f} vs {s:+,.0f}'}" for k, r, s in chk))
     print("\nCLOSED TRADES (net of costs)")
-    for title, closed in [("capital account", led["capital"]), ("signal ledger", led["signal"])]:
+    for title, closed in [("capital account", led["capital"]), ("short account", led["short_account"]), ("signal ledger", led["signal"])]:
         if not closed:
             print(f"  {title}: none"); continue
         print(f"  {title}:")

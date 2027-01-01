@@ -144,16 +144,16 @@ st["positions"]["AAA"] = sb.asdict(sb.StockPos("AAA", "2026-11-05", 102.0, 2.0, 
 ev_ = sb.run_day(st, UNI[:1], {"AAA": {"df": DF, "px": 97.0, "vol": 1000.0}}, TODAY, vol_adj=1.0, regime=None)
 check("positions without a NIFTY entry level still close cleanly (hedged = None)", [r for r in ev_ if r["event"] == "EXIT"][0]["hedged_ret_pct"] is None)
 
-print("SH: short shadow (mirrored rules, no capital, no Kronos)")
+print("SH: short account (mirrored rules, no Kronos)")
 st = fresh()
 called = []
 ev_ = sb.run_day(st, UNI[:2], {"AAA": {"df": DF, "px": 98.0, "vol": 2000.0}, "BBB": {"df": DF, "px": 98.0, "vol": 1000.0}}, TODAY, vol_adj=1.0,
                  kronos_fn=lambda df: called.append(1) or ("SHORT", 0.9), regime=ABOVE)
 check("breakdown + volume -> SHORT shadow position; no volume -> none", list(st["shorts"].keys()) == ["AAA"] and st["positions"] == {})
 sp = st["shorts"]["AAA"]
-check("short shadow: side -1, not a capital slot, Kronos never consulted", sp["side"] == -1 and sp["slot"] is False and called == [])
+check("short account: side -1, takes a slot, Kronos never consulted", sp["side"] == -1 and sp["slot"] is True and called == [])
 e = [json.loads(l) for l in sb.TRADES_LOG.read_text().splitlines()][-1]
-check("ENTRY record: book short_shadow, stop = entry + 2 ATR", e["book"] == "short_shadow" and e["direction"] == "SHORT" and abs(e["stop"] - 102.0) < 1e-6, f"({e['stop']})")
+check("ENTRY record: book short_account, stop = entry + 2 ATR", e["book"] == "short_account" and e["direction"] == "SHORT" and abs(e["stop"] - 102.0) < 1e-6, f"({e['stop']})")
 check("price == 20d low -> no short signal (must break below)", not sb.evaluate_entry(DF, 99.0, 2000.0, vol_adj=1.0, side=-1)["signal"])
 for label, px, want in (("stop (price up 2 ATR)", 102.2, "STOP_LOSS"), ("channel (above the 10d high, below the stop)", 101.5, "CHANNEL_EXIT"), ("hold", 100.0, None)):
     st = fresh()
@@ -164,13 +164,13 @@ for label, px, want in (("stop (price up 2 ATR)", 102.2, "STOP_LOSS"), ("channel
     if want == "STOP_LOSS":
         net = -(102.2 - 98.0) * 100 - 0.001 * 98.0 * 100
         check("short P&L sign, cost, ledger, hedged (NIFTY -1%: the long hedge made money)",
-              abs(ex[0]["pnl_inr"] - net) < 1e-6 and st["stats"]["short_shadow"]["n"] == 1 and st["stats"]["signal"]["n"] == 0
+              abs(ex[0]["pnl_inr"] - net) < 1e-6 and st["stats"]["short_account"]["n"] == 1 and st["stats"]["signal"]["n"] == 0
               and st["stats"]["capital"]["n"] == 0 and abs(ex[0]["nifty_ret_pct"] + 1.0) < 1e-9, f"({ex[0]['pnl_inr']:+.1f}, hedged {ex[0]['hedged_ret_pct']:+.2f}%)")
 st = fresh()
 st["positions"]["AAA"] = sb.asdict(sb.StockPos("AAA", "2026-11-05", 102.0, 2.0, 100, True, 1.7))
 ev_ = sb.run_day(st, UNI[:1], {"AAA": {"df": DF, "px": 97.9, "vol": 2000.0}}, TODAY, vol_adj=1.0, regime=ABOVE)
 check("a breakdown stops out the long and opens the short shadow, independently, same day",
-      [(e["event"], e["book"]) for e in ev_] == [("EXIT", "long"), ("ENTRY", "short_shadow")] and "AAA" not in st["positions"] and "AAA" in st["shorts"])
+      [(e["event"], e["book"]) for e in ev_] == [("EXIT", "long"), ("ENTRY", "short_account")] and "AAA" not in st["positions"] and "AAA" in st["shorts"])
 
 print("TR: 4-ATR trail for longs, base-exit shadow, high-water mark")
 P0 = lambda **kw: sb.StockPos("AAA", "2026-11-05", 102.0, 2.0, 100, True, 1.7, **kw)
@@ -526,7 +526,7 @@ st = fresh()
 buf = io.StringIO()
 with contextlib.redirect_stdout(buf):
     sb.print_status(st)
-check("status on an empty book", "no closed trades yet" in buf.getvalue() and "No open positions" in buf.getvalue() and "SHORT SHADOW" in buf.getvalue())
+check("status on an empty book", "no closed trades yet" in buf.getvalue() and "No open positions" in buf.getvalue() and "SHORT ACCOUNT" in buf.getvalue())
 old = {"positions": {}, "stats": {"signal": {"n": 1, "wins": 1, "pnl_inr": 5.0, "cost_inr": 1.0, "sum_ret_pct": 1.0}, "capital": {"n": 0, "wins": 0, "pnl_inr": 0.0, "cost_inr": 0.0, "sum_ret_pct": 0.0}}}
 sb.STATE_FILE.write_text(json.dumps(old)); st = sb._load_state()
 check("a state file from before the short shadow / hedged columns loads with defaults", st["shorts"] == {} and st["stats"]["signal"]["sum_hedged_pct"] == 0.0 and "short_shadow" in st["stats"])
@@ -551,6 +551,7 @@ def regime_for(D):
     return {"nifty": lvl, "sma200": sma, "above200": lvl > sma}
 
 
+sb.SHORT_SLOTS, sb.SHORT_CAPITAL = 999, 1e12          # the replay compares the short RULE with the research sim, so the short account is left uncapped here
 st = fresh()
 cash_max, cash_min_free, cash_min_eq, cap_calls, cap_max_pos = 0, 1e18, 1e18, 0, 0
 for D in cal:
@@ -563,7 +564,7 @@ for D in cal:
                    "high": float(full[s]["high"].iloc[j]), "low": float(full[s]["low"].iloc[j])}
     sb.run_day(st, uni, data, str(D.date()), vol_adj=1.0, write_logs=False, regime=regime_for(D))
     _ca = sb._cash_account(st, data); cash_max = max(cash_max, _ca["n"]); cash_min_free = min(cash_min_free, _ca["free"]); cash_min_eq = min(cash_min_eq, _ca["equity"])
-    cap_max_pos = max(cap_max_pos, sum(1 for p in st["positions"].values() if p.get("slot")))
+    cap_max_pos = max(cap_max_pos, len(sb._capital_holdings(st)))
     cap_calls += 1 if st["account"]["capital"]["shortfall"] else 0
 
 
@@ -574,9 +575,9 @@ def line(name, k, extra=""):
 
 line("signal book (long, any regime)", "signal", f"  (+{len(st['positions'])} open)")
 line("capital book (3 slots, NIFTY>200-DMA)", "capital")
-line("short shadow", "short_shadow", f"  (+{len(st['shorts'])} open)")
+line("short account (uncapped here)", "short_account", f"  (+{len(st['shorts'])} open)")
 print("  research (N50, OLD exits): long 569 trades +1.07% (hedged +0.58%); short 389 trades -1.31% (hedged -0.58%); the shorts still use the old exits")
-sg, sh = st["stats"]["signal"], st["stats"]["short_shadow"]
+sg, sh = st["stats"]["signal"], st["stats"]["short_account"]
 bsl = st["stats"]["base_shadow"]
 print(f"  base-exit shadow (same entries, OLD exits): {bsl['n']} closed, win {bsl['wins']/max(bsl['n'],1)*100:.0f}%, {bsl['sum_ret_pct']/max(bsl['n'],1):+.2f}%/trade")
 

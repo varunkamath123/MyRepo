@@ -129,7 +129,7 @@ sb._rotate_out(st, "AAA", "risk", 103.0, "2027-01-06", None, "BBB", True, out, p
 check("risk rotation books it once per lot, not squared", near(st["stats"]["risk"]["pnl_inr"], 2 * net1))
 st = fresh(); st["shorts"]["AAA"] = pos(side=-1, slot=False, contract=dict(JAN), fut_entry=102.5, fut_last=102.5, entry_notional=10250.0)
 ev = sb.run_day(st, UNI, data(107.0, JAN, {"JAN": 107.5}), "2027-01-06", vol_adj=1.0)
-x = next((x for x in ev if x["event"] == "EXIT" and x["book"] == "short_shadow"), None)
+x = next((x for x in ev if x["event"] == "EXIT" and x["book"] == "short_account"), None)
 check("short stop-out: sign is right", x is not None and near(x["pnl_inr"], (102.5 - 107.5) * 100 - sb.COST_PCT * 102.5 * 100))
 st = fresh(); st["positions"]["AAA"] = held()
 ev = sb.run_day(st, UNI, data(97.0, JAN, {}), "2027-01-06", vol_adj=1.0)
@@ -148,6 +148,55 @@ check("a long signal: capital and signal only, no shares and no risk lots", p["s
 st = fresh()
 sb.run_day(st, UNI, data(97.0, JAN, {"JAN": 97.5}, vol=2000.0), "2027-01-05", vol_adj=1.0)
 check("a short signal opens nothing", not st["shorts"] and not st["positions"])
+
+print("C8: the capital account is separate from the signal ledger")
+UP = lambda: data(102.0, JAN, {"JAN": 102.5}, vol=2000.0)          # above the 20-day high on 2x volume
+st = fresh(); st["positions"]["AAA"] = held(slot=False)
+ev = sb.run_day(st, UNI, UP(), "2027-01-05", vol_adj=1.0)
+own = st["capital_own"].get("AAA", {})
+check("signal ledger already holds the name: the capital account buys its own record", own.get("slot") is True and own.get("entry_date") == "2027-01-05"
+      and st["positions"]["AAA"]["slot"] is False and st["positions"]["AAA"]["entry_date"] == "2027-01-04" and [e["book"] for e in ev if e["event"] == "ENTRY"] == ["capital"])
+ev = sb.run_day(st, UNI, UP(), "2027-01-06", vol_adj=1.0)
+check("it does not buy the same name twice", not [e for e in ev if e["event"] == "ENTRY"] and len(sb._capital_holdings(st)) == 1)
+ev = sb.run_day(st, UNI, data(96.0, JAN, {"JAN": 96.5}), "2027-01-07", vol_adj=1.0)
+books = sorted((e["book"], e["exit_reason"]) for e in ev if e["event"] == "EXIT")
+check("stops: the signal record and the capital record each exit into their own ledger", [b for b, _ in books] == ["capital", "long"]
+      and st["stats"]["capital"]["n"] == 1 and st["stats"]["signal"]["n"] == 1 and not st["capital_own"] and not st["positions"], f"({books})")
+st = fresh()
+sb.run_day(st, UNI, UP(), "2027-01-05", vol_adj=1.0)
+check("a name nobody holds: one shared record, as before", st["positions"]["AAA"]["slot"] is True and not st["capital_own"])
+st = fresh(); st["positions"]["AAA"] = held(slot=False); st["stats"]["capital"]["pnl_inr"] = -sb.CAPITAL_ACCOUNT + 1000
+sb.run_day(st, UNI, UP(), "2027-01-05", vol_adj=1.0)
+check("no margin room: nothing is bought", not st["capital_own"] and st["positions"]["AAA"]["slot"] is False)
+st = fresh(); st["capital_own"]["AAA"] = held(); st["stats"]["capital"]["pnl_inr"] = -sb.CAPITAL_ACCOUNT + 1000
+ev = sb.run_day(st, UNI, data(102.0, JAN, {"JAN": 102.5}), "2027-01-06", vol_adj=1.0)
+check("a margin call squares off the capital account's own record", not st["capital_own"] and [e["event"] for e in ev] == ["MARGIN_SQUAREOFF"]
+      and st["stats"]["capital"]["squared_off"] == 1 and st["stats"]["signal"]["n"] == 0)
+
+print("C9: the short account")
+sb.SHORTS_ON = True
+DOWN = lambda: data(97.0, JAN, {"JAN": 97.5}, vol=2000.0)          # below the 20-day low on 2x volume
+st = fresh()
+ev = sb.run_day(st, UNI, DOWN(), "2027-01-05", vol_adj=1.0)
+p = st["shorts"].get("AAA", {})
+check("a short signal takes a slot, on the real contract", p.get("slot") is True and p.get("side") == -1 and p["contract"]["key"] == "JAN" and [e["book"] for e in ev] == ["short_account"])
+check("the day's snapshot carries the account", st["account"]["short"]["positions"] == 1 and st["account"]["short"]["margin_used"] > 0)
+ev = sb.run_day(st, UNI, data(110.0, JAN, {"JAN": 110.5}), "2027-01-06", vol_adj=1.0)
+x = next((e for e in ev if e["event"] == "EXIT"), {})
+want = (97.5 - 110.5) * 100 - sb.COST_PCT * 97.5 * 100
+check("stop: booked in the short account at the futures prices", x.get("book") == "short_account" and near(x["pnl_inr"], want)
+      and st["stats"]["short_account"]["n"] == 1 and st["stats"]["short_shadow"]["n"] == 0 and not st["shorts"])
+st = fresh()
+for s in ("X", "Y", "Z"):
+    st["shorts"][s] = dict(held(side=-1), symbol=s)
+sb.run_day(st, UNI, DOWN(), "2027-01-05", vol_adj=1.0)
+check("three shorts open: the fourth is not taken", sorted(st["shorts"]) == ["X", "Y", "Z"])
+st = fresh(); st["stats"]["short_account"]["pnl_inr"] = -sb.SHORT_CAPITAL + 1000
+sb.run_day(st, UNI, DOWN(), "2027-01-05", vol_adj=1.0)
+check("no margin room: not taken", not st["shorts"])
+st = fresh(); st["shorts"]["AAA"] = held(side=-1); st["stats"]["short_account"]["pnl_inr"] = -sb.SHORT_CAPITAL + 1000
+ev = sb.run_day(st, UNI, data(100.0, JAN, {"JAN": 100.5}), "2027-01-06", vol_adj=1.0)
+check("equity below margin: the broker squares it off", not st["shorts"] and [e.get("exit_reason") for e in ev] == ["MARGIN_SQUAREOFF"])
 
 try:
     import paper_trader as pt

@@ -31,7 +31,7 @@ def n100_universe():
 
 
 st = sb._load_state(); uni = {u["symbol"]: u for u in n100_universe()}
-held = set(st["positions"]) | set(st["shorts"])
+held = set()          # Jan 1 2027 (user): the game may pick names another book holds
 q = sb.load_quotes([u["key"] for u in uni.values()])
 nd = load_daily_ohlcv("NIFTY", bars=60); nd = nd[nd["datetime"].dt.dayofweek < 5]
 nifty_px = q.get("NSE_INDEX|Nifty 50", {}).get("px")

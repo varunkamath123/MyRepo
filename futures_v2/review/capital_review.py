@@ -9,11 +9,12 @@ import futures_contracts as fc
 
 CAPITAL = 350_000
 st = sb._load_state(); uni = {u["symbol"]: u for u in sb._load_universe()}
-q = sb.load_quotes([uni[s]["key"] for s in st["positions"]])
+book = dict(st["positions"]); book.update(st["capital_own"])      # the capital account's own record wins for a name both hold
+q = sb.load_quotes([uni[s]["key"] for s in book])
 reg = sb.load_regime()
-fq = fc.quotes([p["contract"]["key"] for p in st["positions"].values() if p.get("contract")])
+fq = fc.quotes([p["contract"]["key"] for p in book.values() if p.get("contract")])
 rows = []
-for sym, p in st["positions"].items():
+for sym, p in book.items():
     pos = sb.StockPos(**p); px = q[uni[sym]["key"]]["px"]; df = sb.load_daily(uni[sym]["key"], bars=60)
     held = int((df["datetime"].dt.normalize() > pd.Timestamp(pos.entry_date)).sum()) + 1
     hw = sb._hwm(pos, df, px); atr = sb._atr_now(df, px); trail = hw - sb.TRAIL_ATR * atr

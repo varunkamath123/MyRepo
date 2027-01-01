@@ -19,6 +19,8 @@ WHY = "book retired on the user's instruction"
 
 def main():
     st = sb._load_state(); uni = {u["symbol"]: u for u in sb._load_universe()}; book_a = pt._load_state()
+    if APPLY and st["stats"]["short_shadow"].get("user_closed"):
+        sys.exit("already applied on 1 Jan 2027; st['shorts'] now belongs to the short account")
     names = sorted(set(st["shorts"]) | {s for s, p in st["positions"].items() if p.get("cash_shares") or p.get("risk_lots")})
     q = sb.load_quotes([uni[s]["key"] for s in names]) if names else {}
     held = [p["contract"]["key"] for p in list(st["positions"].values()) + list(st["shorts"].values()) if p.get("contract")]
