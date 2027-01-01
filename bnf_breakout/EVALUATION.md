@@ -548,3 +548,24 @@ median") pass the rule on the NEXT session's best move (+0.26 / +0.30 points of 
 (|close-open| / range) unchanged, and neither would have rescued the Nov 12 - Dec 7 losses on the live trades. Not adopted; not a
 gate. The audit's other experiments (LEVELS without DAYH/DAYL, convex exits in shadow) need a held-out replay on NIFTY / SENSEX
 5-minute history first; none is started.
+
+
+## Amendment 2027-01-01: premium (selling) shadow switched back on with wider condor wings (owner approved)
+
+**What.** `SHADOW_PREMIUM_ENABLED` True again. It was switched off on 2026-12-02 and never recorded an entry (no `bnf_premium*`
+file exists on the host), so nothing below is chosen from this arm's data.
+
+**Changed before the first entry.**
+- The judged structure is still the iron condor SHORT, 15:20 entry -> 15:20 close on expiry day, short strikes at ATM +- the
+  ATM straddle's mid price. Its wings are now **400 points** beyond the short strikes (`PREM_WING_POINTS`), not 200.
+- `PREM_CHAIN_STRIKES` 25 -> 40. With 400-point wings, 25 strikes would not reach the wings when India VIX is high, and a missing
+  leg records no entry, which would drop exactly the volatile days from the sample.
+
+**Why 400.** On the 14-year weekly proxy (2026-12-01 result above) the 200-point condor is about zero (+0.004% of spot a week,
+CI -0.020..+0.026); wings 1.5% of spot wide did best among the capped structures (+0.036%, CI -0.003..+0.074). 400 points is about
+1.6% of NIFTY at 25,300. It is a fixed number of points, so its share of spot drifts with the index. The proxy is flat-volatility
+and the 1.5% width was picked after looking at it: treat it as a prior that is probably optimistic.
+
+**Unchanged.** The pass rule (>= 60 entries over >= 12 expiries, week-block bootstrap 95% CI of mean net P&L above 0, both
+chronological halves above 0), the secondary GARCH question, and "a pass means a small live test with the maximum loss fixed in
+advance". The arm stays virtual, places no orders, is not a book, and does not touch the champion or restart its n=30 count.

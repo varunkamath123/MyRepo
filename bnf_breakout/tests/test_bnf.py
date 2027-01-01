@@ -2377,9 +2377,9 @@ approx('leg_cost matches round_trip_cost for the same quantity', PR.leg_cost(101
        S.round_trip_cost(101.0, 110.0, 1, cP), 1e-9)
 ok('the shipped STT on option sells is 0.15% (Budget 2026, from 2026-04-01)', bnf_config.STT_SELL_PCT == 0.0015)
 sp_ = PR.plan_strikes(25010.0, 240.0, cP)
-eq('strikes are sized from the ATM straddle: ATM 25000, K = 250 (240 rounded to 50), wings 200 beyond',
+eq('strikes are sized from the ATM straddle: ATM 25000, K = 250 (240 rounded to 50), wings 400 beyond',
    (sp_['atm'], sp_['K'], sp_['F'], sp_['strikes']['CEK'], sp_['strikes']['PEK'], sp_['strikes']['CEW'],
-    sp_['strikes']['PEW']), (25000, 250, 250, 25250, 24750, 25450, 24550))
+    sp_['strikes']['PEW']), (25000, 250, 250, 25250, 24750, 25650, 24350))
 eq('...and never closer than one strike, however cheap the straddle', PR.plan_strikes(25000.0, 10.0, cP)['K'], 50)
 
 LG = lambda b, a: dict(bid=b, ask=a, ltp=(a + b) / 2)
@@ -2598,7 +2598,7 @@ ok('with a position open it wakes for the next 5-minute mark', w_ is not None an
 # config
 eq('the shipped config enables the arm: NIFTY, 15:20 entry, close at 15:20 on expiry, 65 a lot',
    (bnf_config.SHADOW_PREMIUM_ENABLED, bnf_config.PREM_INDEX_SYMBOL, bnf_config.PREM_ENTRY_TIME,
-    bnf_config.PREM_EXIT_TIME, bnf_config.PREM_LOT_SIZE), (False, 'NSE:NIFTY50-INDEX', '15:20', '15:20', 65))
+    bnf_config.PREM_EXIT_TIME, bnf_config.PREM_LOT_SIZE), (True, 'NSE:NIFTY50-INDEX', '15:20', '15:20', 65))
 ok('validate() rejects an exit outside the marking window',
    any('PREM_EXIT_TIME' in x for x in validate_with(SHADOW_PREMIUM_ENABLED=True, PREM_EXIT_TIME='15:28')))
 ok('validate() rejects a quote batch over the Fyers limit', any('PREM_QUOTE_BATCH' in x for x in validate_with(SHADOW_PREMIUM_ENABLED=True, PREM_QUOTE_BATCH=60)))

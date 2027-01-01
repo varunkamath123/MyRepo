@@ -196,7 +196,7 @@ VIX_SYMBOL = 'NSE:INDIAVIX-INDEX'
 # straddle / strangle / iron fly / iron condor (strikes sized from the ATM straddle) and marks every leg every
 # PREM_MARK_EVERY_MIN minutes to expiry, both sides, real bid/ask, exact costs. PRIMARY = iron condor SHORT held to
 # PREM_EXIT_TIME on expiry day. See bnf_premium.py and EVALUATION.md (amendment 2026-12-01).
-SHADOW_PREMIUM_ENABLED = False   # OFF 2026-12-02: the owner chose to stay with option BUYING (14-year proxy: capped condor ~0)
+SHADOW_PREMIUM_ENABLED = True    # ON again 2027-01-01 with wider wings, before its first entry (EVALUATION.md amendment)
 PREM_INDEX_SYMBOL = 'NSE:NIFTY50-INDEX'
 PREM_LOT_SIZE = 65                # NIFTY lot since Jan 2026
 PREM_LOTS = 1
@@ -205,7 +205,7 @@ PREM_ENTRY_TIME = '15:20'         # pre-registered
 PREM_ENTRY_TOLERANCE_MIN = 3
 PREM_MIN_DTE = 1                  # calendar days; on expiry day the NEXT weekly is used
 PREM_SHORT_MULT = 1.0             # condor/strangle short strikes at ATM +- this x the ATM straddle (~0.8 sigma to expiry)
-PREM_WING_POINTS = 200            # condor wings this far beyond the short strikes
+PREM_WING_POINTS = 400            # condor wings this far beyond the short strikes (200 until 2027-01-01, never traded)
 PREM_EXIT_TIME = '15:20'          # pre-registered: close on expiry day at this mark (before settlement: no exercise STT)
 PREM_MARK_EVERY_MIN = 5
 PREM_FIRST_MARK = '09:20'
@@ -213,7 +213,7 @@ PREM_LAST_MARK = '15:25'
 PREM_MARK_TOLERANCE_MIN = 2       # a slot not marked within this many minutes is skipped (and simply absent)
 PREM_TP_FRAC = 0.5                # exploratory rule: take profit at +50% of the credit ...
 PREM_SL_FRAC = 1.0                # ... or stop at a loss equal to the credit (closing cost = 2 x credit)
-PREM_CHAIN_STRIKES = 25           # optionchain strikecount: +/- 25 strikes of 50 = +/- 1,250 points
+PREM_CHAIN_STRIKES = 40           # optionchain strikecount: +/- 40 strikes of 50 = +/- 2,000 points (reaches the wings on high-VIX days)
 PREM_QUOTE_BATCH = 50             # Fyers quotes accepts up to 50 symbols per request
 
 # -- CHAMPION / CHALLENGER (2026-12-02, owner's call) ----------------------------------------------------------------
