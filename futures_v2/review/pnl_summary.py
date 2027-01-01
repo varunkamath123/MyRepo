@@ -75,7 +75,7 @@ def _book_b():
                 add("risk", r, r["pnl_risk_inr"], r["ret_pct"], r["exit_date"], r["exit_reason"])
             if r.get("cash_shares", 0) > 0:
                 add("cash", r, r["pnl_cash_inr"], r["pnl_cash_inr"] / (r["cash_shares"] * r["entry_price"]) * 100, r["exit_date"], r["exit_reason"])
-        elif ev in ("ROTATE_OUT", "MARGIN_SQUAREOFF"):
+        elif ev in ("ROTATE_OUT", "MARGIN_SQUAREOFF", "USER_CLOSE"):
             add(r["book"], r, r["pnl_ledger_inr"], r["ret_pct"], r["rotate_date"], ev)
     st = sb._load_state(); uni = {u["symbol"]: u for u in sb._load_universe()}
     syms = set(st["positions"]) | set(st["shorts"])

@@ -343,6 +343,8 @@ def _rotate_out(st: dict, sym: str, ledger: str, px: float, today: str, nifty_no
     s_["sum_hedged_pct"] += hedged if hedged is not None else 0.0
     if event == "ROTATE_OUT":
         s_["rotated"] = s_.get("rotated", 0) + 1
+    elif event == "USER_CLOSE":
+        s_["user_closed"] = s_.get("user_closed", 0) + 1
     else:
         s_["squared_off"] = s_.get("squared_off", 0) + 1
     if ledger == "capital":
@@ -359,7 +361,8 @@ def _rotate_out(st: dict, sym: str, ledger: str, px: float, today: str, nifty_no
     events.append(rec)
     if write_logs:
         _append(TRADES_LOG, rec)
-    log.info("[%s] %s of the %s ledger @ %.2f (%+.2f%%, %d calendar days) -- %s; stays in the signal ledger", sym, "ROTATE OUT" if event == "ROTATE_OUT" else "MARGIN SQUARE-OFF", ledger, px, ret_pct, held, replaced_by)
+    log.info("[%s] %s of the %s ledger @ %.2f (%+.2f%%, %d calendar days) -- %s; stays in the signal ledger", sym,
+             {"ROTATE_OUT": "ROTATE OUT", "USER_CLOSE": "CLOSED BY THE USER"}.get(event, "MARGIN SQUARE-OFF"), ledger, px, ret_pct, held, replaced_by)
 
 
 def _mrate(data: dict, sym: str) -> float:
